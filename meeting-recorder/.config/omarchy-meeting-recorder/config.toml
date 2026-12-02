@@ -47,6 +47,10 @@ name = "Set recording type…"
 command = "~/.local/bin/meeting-analyze type"
 
 [[action]]
+name = "Open a past recording…"
+command = "~/.local/bin/meeting-analyze recordings"
+
+[[action]]
 name = "Import audio files…"
 command = "~/.local/bin/meeting-analyze import"
 

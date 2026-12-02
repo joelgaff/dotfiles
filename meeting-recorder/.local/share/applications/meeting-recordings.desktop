@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Recordings
+Comment=Pick a past Meeting Recorder recording and open it
+Exec=sh -c "~/.local/bin/meeting-analyze recordings"
+Icon=audio-x-generic
+Terminal=false
+Categories=Audio;Utility;
+Keywords=meeting;recorder;recording;voice;memo;transcript;past;history;

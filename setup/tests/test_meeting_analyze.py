@@ -43,6 +43,13 @@ printf 'ogg' > "$last"
 FAKE_NOTIFY = """#!/bin/bash
 echo "$*" >> "$FAKE_LOG/notified"
 """
+# The Omarchy picker: options on stdin, prints $FAKE_MENU, or exits 1 (Escape).
+FAKE_MENU_SELECT = """#!/bin/bash
+printf '%s\\n' "$*" >> "$FAKE_LOG/menu-args"
+cat > "$FAKE_LOG/menu-options"
+[ -n "${FAKE_MENU+x}" ] || exit 1
+printf '%s' "$FAKE_MENU"
+"""
 FAKE_WL_COPY = """#!/bin/bash
 cat > "$FAKE_LOG/clipboard"
 """
@@ -87,7 +94,7 @@ class Base(unittest.TestCase):
         for name, body in [("omarchy-meeting-recorder", FAKE_RECORDER),
                            ("wl-copy", FAKE_WL_COPY), ("zenity", FAKE_ZENITY),
                            ("ffprobe", FAKE_FFPROBE), ("ffmpeg", FAKE_FFMPEG),
-                           ("notify-send", FAKE_NOTIFY)]:
+                           ("notify-send", FAKE_NOTIFY), ("omarchy-menu-select", FAKE_MENU_SELECT)]:
             (self.bin / name).write_text(body)
             (self.bin / name).chmod(0o755)
 
@@ -344,7 +351,7 @@ class Errors(Base):
     def test_every_action_in_the_config_has_a_command_that_exists(self):
         config = (SHIPPED_PROMPTS.parent / "config.toml").read_text()
         for arg in ("notes", "action-items", "takeaways", "follow-up-email", "ask",
-                    "speakers", "set-vault", "type", "preview", "import"):
+                    "speakers", "set-vault", "type", "preview", "import", "recordings"):
             self.assertIn(f'"~/.local/bin/meeting-analyze {arg}"', config)
 
 
@@ -624,6 +631,10 @@ class Imports(Base):
         self.assertTrue(names[0].endswith(" good"))
         self.assertIn("broken.m4a", (self.log / "notified").read_text())
 
+    def test_the_done_notification_does_not_promise_ctrl_f(self):
+        self.run_script("import", str(self.memo()))
+        self.assertNotIn("Ctrl+F", (self.log / "notified").read_text())
+
     def test_without_files_it_asks_for_them_and_the_type(self):
         a, b = self.memo("a.m4a"), self.memo("b.m4a")
         # One fake answers both dialogs: the picker reads it as files, the type dialog fails to match
@@ -702,6 +713,81 @@ class Previews(Base):
         self.run_script("preview", FAKE_ZENITY="Action items")
         self.run_script("preview", FAKE_ZENITY="Hide the preview")
         self.assertEqual(self.notes_md().read_text(), "Agenda: invoices\n")
+
+
+class PastRecordings(Base):
+    def add(self, folder, title, started_at, minutes, speakers, kind=None, manifest=True):
+        d = self.home / "Documents/Meetings" / folder
+        d.mkdir(parents=True)
+        (d / "transcript.md").write_text(f"# {title}\n")
+        if manifest:
+            (d / f"{title}.meeting-recorder").write_text(json.dumps(
+                {"title": title, "started_at": started_at, "duration_secs": minutes * 60,
+                 "speakers": speakers}))
+        if kind:
+            (d / ".meeting-analyze.json").write_text(json.dumps({"type": kind}))
+        return d
+
+    def setUp(self):
+        super().setUp()
+        # 2026-12-02 09:59 UTC and 2026-11-30 10:39 UTC
+        self.coaching = self.add("202612020959 Coaching call", "Coaching call", 1796205540, 58,
+                               ["Joel", "Sam Rivera"])
+        self.dinner = self.add("202611301039 Dinner", "Dinner", 1796035140, 12,
+                               ["Joel", "Speaker 2"], kind="family")
+        self.old = self.add("202610081528 Meeting 15-28", "x", 0, 0, [], manifest=False)
+
+    def options(self):
+        return (self.log / "menu-options").read_text().splitlines()
+
+    def test_lists_every_recording_newest_first(self):
+        self.run_script("recordings")
+        opts = self.options()
+        self.assertEqual(len(opts), 3)
+        self.assertIn("Coaching call", opts[0])
+        self.assertIn("Dinner", opts[1])
+        self.assertIn("Meeting 15-28", opts[2])  # no manifest: the folder name
+
+    def test_each_row_says_when_how_long_who_and_type(self):
+        self.run_script("recordings")
+        coaching, dinner, _ = self.options()
+        self.assertIn("Wed 2 Dec 2026, 09:59", coaching)
+        self.assertIn("58 min", coaching)
+        self.assertIn("Sam Rivera", coaching)
+        self.assertNotIn("Joel", coaching.split("\t", 2)[-1])
+        self.assertNotIn("Meeting", coaching.split("\t", 2)[-1])  # the default type is not shown
+        self.assertIn("Family conversation", dinner)
+        self.assertNotIn("Speaker 2", dinner)
+
+    def test_rows_with_an_obsidian_note_say_so(self):
+        folder = self.vault / "voice/Omarchy Meeting Recorder"
+        folder.mkdir(parents=True)
+        (folder / "a.md").write_text('---\nrecording: "202612020959 Coaching call"\n---\n')
+        self.run_script("recordings")
+        coaching, dinner, _ = self.options()
+        self.assertIn("Obsidian", coaching)
+        self.assertNotIn("Obsidian", dinner)
+
+    def test_picking_one_opens_it_in_the_recorder(self):
+        self.run_script("recordings")
+        picked = self.options()[1].split("\t", 1)[1]  # what the menu returns: no icon
+        r = self.run_script("recordings", FAKE_MENU=picked)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(f"open {self.dinner}", (self.log / "opened").read_text())
+
+    def test_escape_opens_nothing(self):
+        r = self.run_script("recordings")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertFalse((self.log / "opened").exists())
+
+    def test_no_recordings_yet(self):
+        for d in (self.coaching, self.dinner, self.old):
+            for f in d.iterdir():
+                f.unlink()
+            d.rmdir()
+        r = self.run_script("recordings")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("No recordings", self.last_line(r.stderr))
 
 
 if __name__ == "__main__":

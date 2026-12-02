@@ -15,7 +15,7 @@ Actions for Omarchy Meeting Recorder, in
 Commands: <kind> (any prompts/<kind>.md), ask (a question of your own, typed
 in a dialog), speakers (names the unnamed speakers, after you confirm them),
 preview (shows a section of the note in the recorder, beside the
-transcript), type (meeting, family conversation or personal voice note: picks
+transcript), recordings (pick any past recording and open it in the recorder), type (meeting, family conversation or personal voice note: picks
 prompts/<kind>.<type>.md when there is one), import [--type T] [files]
 (makes meetings of audio files, in the background when picked in a dialog),
 set-vault.
@@ -985,15 +985,91 @@ def import_files(args):
                 print(f"  {out}")
     summary = f"Imported {len(done)}" + (f", skipped {len(skipped)} imported before" if skipped else "") \
         + (f", {len(failed)} failed" if failed else "")
-    notify(summary, "Open them in Meeting Recorder (Ctrl+F finds them)" if done else "")
+    notify(summary, "Open them with Recordings in the app launcher" if done else "")
     print(summary)
     if failed:
         raise Failure(f"{len(failed)} failed: {', '.join(failed)}")
 
 
+# --- past recordings ------------------------------------------------------------------
+
+ICONS = {"meeting": "\uf130", "family": "\uf0c0", "voice-note": "\uf075"}  # mic, people, speech
+
+
+def notes_in_vault():
+    """The `recording:` ids that have a note in the vault, or none without a vault."""
+    try:
+        folder = find_vault() / NOTES_FOLDER
+    except Failure:
+        return set()
+    ids = set()
+    for f in folder.glob("*.md") if folder.is_dir() else []:
+        rec = properties(f.read_text()).get("recording")
+        if rec:
+            ids.add(str(rec))
+    return ids
+
+
+def list_recordings():
+    """[(started_at, folder, title, subtext, kind)], newest first."""
+    me = my_name()
+    mine = {me, me.split(" ")[0]} if me else set()
+    in_vault = notes_in_vault()
+    rows = []
+    for folder in meetings_dir().iterdir() if meetings_dir().is_dir() else []:
+        if not folder.is_dir() or folder.name.startswith("."):
+            continue
+        stamp, _, rest = folder.name.partition(" ")
+        manifest = next(iter(sorted(folder.glob("*.meeting-recorder"))), None)
+        try:
+            data = json.loads(manifest.read_text()) if manifest else {}
+        except (OSError, ValueError):
+            data = {}
+        started = data.get("started_at") or 0
+        if not started:
+            try:
+                started = int(time.mktime(time.strptime(stamp, "%Y%m%d%H%M")))
+            except ValueError:
+                started = int(folder.stat().st_mtime)
+        title = data.get("title") if manifest else None
+        title = title or rest or folder.name
+        kind = meeting_type(folder)
+        parts = [time.strftime("%a %-d %b %Y, %H:%M", time.localtime(started))]
+        minutes = round((data.get("duration_secs") or 0) / 60)
+        if minutes:
+            parts.append(f"{minutes} min")
+        people = [p for p in dict.fromkeys(data.get("speakers") or [])
+                  if not UNNAMED.match(p) and p not in mine]
+        if people:
+            parts.append(", ".join(people[:3]) + (f" +{len(people) - 3}" if len(people) > 3 else ""))
+        if kind != "meeting":
+            parts.append(TYPES[kind])
+        if folder.name in in_vault:
+            parts.append("in Obsidian")
+        rows.append((started, folder, title, " · ".join(parts), kind))
+    return sorted(rows, key=lambda r: r[0], reverse=True)
+
+
+def recordings():
+    rows = list_recordings()
+    if not rows:
+        raise Failure(f"No recordings in {meetings_dir()} yet")
+    by_choice = {}
+    for _, folder, title, sub, _ in rows:
+        by_choice.setdefault(f"{title}\t{sub}", folder)
+    options = "\n".join(f"{ICONS[k]}\t{t}\t{s}" for _, _, t, s, k in rows) + "\n"
+    picked = subprocess.run(["omarchy-menu-select", "Recordings", "--", "--width", "720",
+                             "--maxheight", "640"], input=options, capture_output=True, text=True)
+    choice = picked.stdout.rstrip("\n")
+    if picked.returncode != 0 or choice not in by_choice:
+        raise Failure("Cancelled")
+    reopen(by_choice[choice])
+    print(f"Opened {choice.split(chr(9))[0]}")
+
+
 def main(args):
     commands = {"set-vault": set_vault, "ask": ask_anything, "speakers": name_speakers,
-                "type": set_type, "preview": preview}
+                "type": set_type, "preview": preview, "recordings": recordings}
     try:
         if args[:1] == ["import"]:
             import_files(args[1:])
