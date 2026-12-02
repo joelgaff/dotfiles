@@ -1,0 +1,74 @@
+# btrfsmaintenance configuration.
+#
+# Deployed by ~/.local/bin/omarchy-btrfs-maintenance (or the repo-wide
+# `sudo cp -rT ~/dotfiles/systemd/etc /etc`). Editing this file is enough to
+# change the schedule: btrfsmaintenance-refresh.path watches it and rewrites
+# the timers when it changes.
+#
+# WHY THIS EXISTS
+#
+# Btrfs claims disk space in chunks and permanently earmarks each one as either
+# data or metadata. Deleting files empties chunks but does not return them, so
+# over months the data chunks claim every unallocated byte on the device. When
+# metadata then needs one more chunk there is nothing left to carve it from,
+# and small writes start failing with ENOSPC while df still reports hundreds of
+# gigabytes free. git is usually the first thing to break.
+#
+# The beelink hit exactly that on 2026-12-01: 1.00 MiB unallocated on a 930 GiB
+# drive, metadata 5.99 of 6.50 GiB (92%), data 610 of 916 GiB (67%). A single
+# `btrfs balance start -dusage=10 /` returned 154 GiB to the pool.
+#
+# A periodic balance keeps that from recurring. Arch ships no btrfs maintenance
+# timers at all, so without this nothing ever reclaims chunks. Omarchy has four
+# open PRs/issues about it (omacom/omarchy #17399, #6553, #15528, #15590), none
+# merged as of 2026-12-01, so this is ours to carry.
+
+# Tag messages in the journal rather than dumping to stdout, so failures are
+# greppable after the fact: journalctl -t btrfs-balance
+BTRFS_LOG_OUTPUT="journal"
+
+# ---------------------------------------------------------------- balance ---
+# "auto" covers every mounted btrfs filesystem, so this file is portable across
+# machines with different layouts instead of hardcoding "/".
+BTRFS_BALANCE_MOUNTPOINTS="auto"
+BTRFS_BALANCE_PERIOD="weekly"
+
+# Upstream default is "5 10". The extra 20 is deliberate: by the time the
+# beelink was noticed, 10 was only just enough, and a pass that reclaims
+# nothing is cheap. Each value is a separate pass, lowest first.
+# Do not add values near 100 -- that rewrites the entire filesystem.
+BTRFS_BALANCE_DUSAGE="5 10 20"
+BTRFS_BALANCE_MUSAGE="5"
+
+# ------------------------------------------------------------------ scrub ---
+# Verifies every checksum and repairs from the good copy where one exists.
+# Worth having anywhere real data lives; idle priority keeps it out of the way.
+BTRFS_SCRUB_MOUNTPOINTS="auto"
+BTRFS_SCRUB_PERIOD="monthly"
+BTRFS_SCRUB_PRIORITY="idle"
+BTRFS_SCRUB_READ_ONLY="false"
+
+# ----------------------------------------------------------------- defrag ---
+# Left off on purpose. Defragmenting a file breaks its reflinks, so shared
+# extents between snapshots get duplicated and space usage can jump sharply on
+# a machine that takes snapshots. Not worth it for the seek time saved on SSD.
+BTRFS_DEFRAG_PATHS=""
+BTRFS_DEFRAG_PERIOD="none"
+BTRFS_DEFRAG_MIN_SIZE="+1M"
+
+# ------------------------------------------------------------------- trim ---
+# Off because it cannot currently work on these machines. Root is LUKS and the
+# mapper is opened without allow-discards, so discards stop at the crypt layer:
+#
+#   lsblk -o NAME,DISC-GRAN /dev/mapper/root   ->   0B
+#
+# Turning this on would run fstrim weekly against a device that silently
+# ignores it. Fixing it means adding allow-discards to the LUKS options, which
+# is a real (if small) privacy tradeoff on an encrypted disk: it reveals which
+# blocks are unused. Decide that separately, then set this to "weekly".
+BTRFS_TRIM_PERIOD="none"
+BTRFS_TRIM_MOUNTPOINTS="auto"
+
+# Run tasks one at a time when schedules overlap, rather than letting a balance
+# and a scrub fight over the same disk.
+BTRFS_ALLOW_CONCURRENCY="false"

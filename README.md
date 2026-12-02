@@ -131,6 +131,49 @@ What's in there:
 
 After changing the UPower drop-in, `sudo systemctl restart upower`.
 
+- `default/btrfsmaintenance` — weekly btrfs balance and monthly scrub. See
+  [Btrfs Maintenance](#btrfs-maintenance).
+
+### Btrfs Maintenance
+
+Btrfs claims disk space in chunks and permanently marks each as data or
+metadata. Deleting files empties chunks but never returns them, so over months
+the data chunks claim every unallocated byte while sitting two-thirds empty.
+Metadata then has nowhere to grow and small writes start failing with
+`No space left on device` — while `df` reports hundreds of gigabytes free. git
+updating its index is usually the first thing to break.
+
+The beelink hit exactly that on 2026-12-01: **1.00 MiB unallocated** on a
+930 GiB drive, metadata at 92%, data chunks only 67% full. One
+`btrfs balance start -dusage=10 /` returned 154 GiB to the pool.
+
+Arch ships no btrfs maintenance timers, so nothing reclaims chunks on its own.
+Omarchy has four open PRs/issues about this (omacom/omarchy #17399, #6553,
+#15528, #15590), none merged as of 2026-12-01, so this repo carries the fix.
+
+Run once per machine:
+
+```bash
+omarchy-btrfs-maintenance          # install, configure, enable, report
+omarchy-btrfs-maintenance --now    # also balance immediately
+omarchy-btrfs-maintenance --status # report only, changes nothing
+```
+
+It installs `btrfsmaintenance`, deploys the tracked config, and enables
+`btrfs-balance.timer`, `btrfs-scrub.timer` and `btrfsmaintenance-refresh.path`.
+It exits cleanly on non-btrfs roots, so it is safe to run anywhere. `--status`
+never needs a password and warns when unallocated space drops under 4 GiB
+(metadata is DUP, so 1 GiB of growth costs 2 GiB unallocated).
+
+Schedule changes go in `systemd/etc/default/btrfsmaintenance`; the
+`btrfsmaintenance-refresh.path` watcher rewrites the timers when that file
+changes, so a redeploy is enough.
+
+Two things deliberately left off, both explained in the config file: **defrag**
+breaks reflinks and can inflate space usage on a machine that takes snapshots,
+and **trim** cannot work while root's LUKS mapper is opened without
+`allow-discards` (`lsblk -o NAME,DISC-GRAN /dev/mapper/root` reports `0B`).
+
 ### Config Drift
 
 Omarchy migrations replace stowed files with plain copies (see

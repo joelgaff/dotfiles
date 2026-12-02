@@ -1,0 +1,133 @@
+#!/usr/bin/env bash
+# Set up periodic btrfs balance and scrub on an Omarchy machine.
+#
+# Btrfs earmarks disk space in chunks as either data or metadata and never
+# hands a chunk back on its own. Delete enough files and you get a drive whose
+# data chunks have claimed every unallocated byte while sitting two-thirds
+# empty. Metadata then cannot grow, and small writes fail with
+# "No space left on device" while df cheerfully reports 300 GB free. git
+# updating its index is usually the first casualty.
+#
+# Arch ships no btrfs maintenance timers, so nothing ever reclaims those
+# chunks. Omarchy has four open PRs/issues about this (omacom/omarchy #17399,
+# #6553, #15528, #15590), none merged, so we carry the fix ourselves.
+#
+# Run once per machine. Safe and idempotent: re-running only reports state.
+#
+#   omarchy-btrfs-maintenance          # install, configure, enable, report
+#   omarchy-btrfs-maintenance --now    # also run a balance immediately
+#   omarchy-btrfs-maintenance --status # report only, change nothing
+#
+# Needs sudo for the package install, the config copy and enabling the timers.
+
+set -uo pipefail
+
+CONFIG_SRC="$HOME/dotfiles/systemd/etc/default/btrfsmaintenance"
+CONFIG_DST="/etc/default/btrfsmaintenance"
+TIMERS=(btrfs-balance.timer btrfs-scrub.timer)
+WATCHER="btrfsmaintenance-refresh.path"
+
+bold() { printf '\033[1m%s\033[0m\n' "$1"; }
+warn() { printf '\033[33m%s\033[0m\n' "$1" >&2; }
+die()  { printf '\033[31m%s\033[0m\n' "$1" >&2; exit 1; }
+
+report() {
+  bold "Filesystem state"
+  # Deliberately NOT sudo: reporting must never trigger a password prompt.
+  # Unprivileged btrfs prints a warning and omits per-device detail on stderr,
+  # but the Overall block we care about still comes through on stdout.
+  local usage
+  usage=$(btrfs filesystem usage / 2>/dev/null)
+
+  printf '%s\n' "$usage" |
+    grep -E "Device size|Device allocated|Device unallocated|^Data,|^Metadata," |
+    sed 's/^/  /'
+
+  # Warn when unallocated space is too small for metadata to claim another
+  # chunk. Metadata is DUP, so 1 GiB of growth costs 2 GiB unallocated; treat
+  # anything under 4 GiB as the danger zone. Note GiB and TiB also end in "B",
+  # so the unit has to be matched exactly rather than with a *B glob.
+  local unalloc num unit
+  unalloc=$(printf '%s\n' "$usage" | awk '/Device unallocated/ {print $3}')
+  num=${unalloc%[KMGTP]iB}
+  unit=${unalloc#"$num"}
+
+  local low=0
+  case "$unit" in
+    B|KiB|MiB) low=1 ;;
+    GiB) awk "BEGIN{exit !($num < 4)}" && low=1 ;;
+  esac
+
+  if [ "$low" = 1 ]; then
+    warn ""
+    warn "  Only $unalloc unallocated. Metadata has almost nowhere to grow."
+    warn "  Run with --now, or by hand: sudo btrfs balance start -dusage=10 /"
+  fi
+
+  echo
+  bold "Timers"
+  local t
+  for t in "${TIMERS[@]}" "$WATCHER"; do
+    printf '  %-32s %s\n' "$t" "$(systemctl is-enabled "$t" 2>&1)"
+  done
+  systemctl list-timers --all 2>/dev/null |
+    grep -E 'btrfs' | sed 's/^/  /' || true
+}
+
+[ "${1:-}" = "--status" ] && { report; exit 0; }
+
+# ---------------------------------------------------------------- guards ---
+
+[ -r /proc/mounts ] || die "Cannot read /proc/mounts"
+
+fstype=$(findmnt -no FSTYPE / 2>/dev/null)
+if [ "$fstype" != "btrfs" ]; then
+  echo "Root is $fstype, not btrfs. Nothing to do."
+  exit 0
+fi
+
+command -v pacman >/dev/null || die "No pacman. This script is Arch/Omarchy only."
+[ -f "$CONFIG_SRC" ] || die "Missing $CONFIG_SRC (is the dotfiles repo checked out?)"
+
+# ------------------------------------------------------------- install ---
+
+if pacman -Q btrfsmaintenance >/dev/null 2>&1; then
+  echo "btrfsmaintenance already installed."
+else
+  bold "Installing btrfsmaintenance"
+  sudo pacman -S --needed --noconfirm btrfsmaintenance || die "Install failed."
+fi
+
+# -------------------------------------------------------------- configure ---
+
+if sudo cmp -s "$CONFIG_SRC" "$CONFIG_DST" 2>/dev/null; then
+  echo "Config already matches the repo."
+else
+  bold "Installing config to $CONFIG_DST"
+  # Keep whatever the package shipped, once, so a bad edit here is recoverable.
+  if [ -f "$CONFIG_DST" ] && [ ! -f "$CONFIG_DST.pkg-orig" ]; then
+    sudo cp -a "$CONFIG_DST" "$CONFIG_DST.pkg-orig"
+    echo "  Saved the packaged default to $CONFIG_DST.pkg-orig"
+  fi
+  sudo install -Dm644 "$CONFIG_SRC" "$CONFIG_DST" || die "Could not write $CONFIG_DST"
+fi
+
+# ----------------------------------------------------------------- enable ---
+
+bold "Enabling timers"
+# The .path watcher re-reads the config and rewrites timer schedules whenever
+# the file changes, so future edits to the dotfiles copy take effect on deploy
+# without re-running this script.
+sudo systemctl enable --now "$WATCHER" "${TIMERS[@]}" ||
+  die "Could not enable timers."
+
+# ------------------------------------------------------------- immediate ---
+
+if [ "${1:-}" = "--now" ]; then
+  bold "Running a balance now (cancel any time: sudo btrfs balance cancel /)"
+  sudo systemctl start btrfs-balance.service
+  echo "Started. Follow it with: journalctl -fu btrfs-balance.service"
+fi
+
+echo
+report
