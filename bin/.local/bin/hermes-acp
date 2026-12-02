@@ -1,4 +1,2 @@
-#!/usr/bin/env bash
-unset PYTHONPATH
-unset PYTHONHOME
-exec "/home/joel/.hermes/hermes-agent/venv/bin/python" "/home/joel/.hermes/hermes-agent/hermes" acp "$@"
+#!/bin/sh
+exec /home/joel/.hermes/hermes-agent/.hermes/bin/hermes-acp "$@"

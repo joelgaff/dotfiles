@@ -1,0 +1,38 @@
+# Stow aborts the ENTIRE run (every package, not just this one) when a package
+# contains an absolute symlink: "source is an absolute symlink ... All
+# operations aborted." The post-update restow hook therefore did nothing at all
+# while these were tracked, and drift accumulated unnoticed.
+#
+# These five are pointers to machine-specific paths outside the repo (a uv
+# Python build, an Omarchy plugin, a checkout under ~/Work). There is nothing
+# to deploy: the target either exists on a given machine or it does not, and
+# stowing a symlink-to-a-symlink would not help either way. So skip them and
+# let stow manage the real scripts.
+#
+# Listing anything here REPLACES stow's built-in ignore list, so the standard
+# entries have to be repeated below.
+
+# --- the absolute symlinks ---
+cua-driver
+herdr-app
+pingback-deploy
+python3\.11
+reel
+
+# --- stow's defaults, restored ---
+RCS
+.+,v
+CVS
+\.\#.+
+\.cvsignore
+\.svn
+_darcs
+\.hg
+\.git
+\.gitignore
+\.gitmodules
+.+~
+\#.*\#
+^/README.*
+^/LICENSE.*
+^/COPYING
