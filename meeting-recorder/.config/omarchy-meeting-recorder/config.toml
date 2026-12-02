@@ -8,6 +8,10 @@
 # A new prompt file + an entry here = a new action. Meeting notes add a
 # "Since last time" section when there is an earlier note with the same people.
 # ask, speakers and since-last-time are special prompts, not menu analyses.
+# <kind>.<type>.md is <kind> for one recording type (meeting, family,
+# voice-note): "Set recording type…" picks the type, and only changes which
+# prompt is used. Import audio files… (also `meeting-analyze import <files>`)
+# makes meetings of audio files, like the app's own import, in the background.
 # Each machine picks its vault once with "Set Obsidian vault for this machine".
 
 [[action]]
@@ -33,6 +37,18 @@ command = "~/.local/bin/meeting-analyze ask"
 [[action]]
 name = "Name speakers (Claude)"
 command = "~/.local/bin/meeting-analyze speakers"
+
+[[action]]
+name = "Preview a section here…"
+command = "~/.local/bin/meeting-analyze preview"
+
+[[action]]
+name = "Set recording type…"
+command = "~/.local/bin/meeting-analyze type"
+
+[[action]]
+name = "Import audio files…"
+command = "~/.local/bin/meeting-analyze import"
 
 [[action]]
 name = "Set Obsidian vault for this machine"

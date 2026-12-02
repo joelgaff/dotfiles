@@ -17,12 +17,31 @@ SCRIPT = HERE.parent.parent / "bin/.local/bin/meeting-analyze"
 SHIPPED_PROMPTS = HERE.parent.parent / "meeting-recorder/.config/omarchy-meeting-recorder/prompts"
 
 FAKE_RECORDER = """#!/bin/bash
-[ "$1" = ask ] || exit 2
-printf '%s' "$2" > "$FAKE_LOG/prompt"
-printf '%s\n=====\n' "$2" >> "$FAKE_LOG/prompts"
-cat > "$FAKE_LOG/stdin"
-if [ -n "${FAKE_FAIL:-}" ]; then echo "Claude is not logged in" >&2; exit 1; fi
-printf '%s\\n' "$FAKE_ANSWER"
+case "$1" in
+  ask)
+    printf '%s' "$2" > "$FAKE_LOG/prompt"
+    printf '%s\\n=====\\n' "$2" >> "$FAKE_LOG/prompts"
+    cat > "$FAKE_LOG/stdin"
+    if [ -n "${FAKE_FAIL:-}" ]; then echo "Claude is not logged in" >&2; exit 1; fi
+    printf '%s\\n' "$FAKE_ANSWER" ;;
+  transcribe-file)
+    echo "$2" >> "$FAKE_LOG/transcribed"
+    case "$2" in *broken*) echo "no speech" >&2; exit 1 ;; esac
+    printf '# Transcript\\n\\n- **Date:** 2030-01-01 00:00\\n- **Duration:** 01:05\\n- **Language:** English\\n\\n## Transcript\\n\\n**[00:00] Speaker 1:** Hello there.\\n\\n**[00:04] Speaker 2:** Hi Grandma.\\n\\n**[00:09] Speaker 1:** How was school?\\n\\n' ;;
+  *) echo "open $*" >> "$FAKE_LOG/opened" ;;
+esac
+"""
+# ffprobe gives the memo's creation time; ffmpeg writes its last argument.
+FAKE_FFPROBE = """#!/bin/bash
+echo "${FAKE_CREATED:-2026-02-10T19:58:42.000000Z}"
+"""
+FAKE_FFMPEG = """#!/bin/bash
+echo "$*" >> "$FAKE_LOG/ffmpeg"
+for last; do :; done
+printf 'ogg' > "$last"
+"""
+FAKE_NOTIFY = """#!/bin/bash
+echo "$*" >> "$FAKE_LOG/notified"
 """
 FAKE_WL_COPY = """#!/bin/bash
 cat > "$FAKE_LOG/clipboard"
@@ -66,7 +85,9 @@ class Base(unittest.TestCase):
         for d in (self.home, self.config, self.state, self.log, self.bin):
             d.mkdir(parents=True)
         for name, body in [("omarchy-meeting-recorder", FAKE_RECORDER),
-                           ("wl-copy", FAKE_WL_COPY), ("zenity", FAKE_ZENITY)]:
+                           ("wl-copy", FAKE_WL_COPY), ("zenity", FAKE_ZENITY),
+                           ("ffprobe", FAKE_FFPROBE), ("ffmpeg", FAKE_FFMPEG),
+                           ("notify-send", FAKE_NOTIFY)]:
             (self.bin / name).write_text(body)
             (self.bin / name).chmod(0o755)
 
@@ -76,7 +97,7 @@ class Base(unittest.TestCase):
         self.prompts.mkdir()
         (self.prompts / "action-items.md").write_text("# Action items\n\nList the action items.\n")
         (self.prompts / "notes.md").write_text("# Meeting notes\n\nWrite notes.\n")
-        for special in ("ask", "speakers", "since-last-time"):
+        for special in ("ask", "speakers", "since-last-time", "notes.family", "notes.voice-note"):
             shipped = SHIPPED_PROMPTS / f"{special}.md"
             if shipped.exists():
                 (self.prompts / shipped.name).write_text(shipped.read_text())
@@ -96,6 +117,8 @@ class Base(unittest.TestCase):
             "FAKE_LOG": str(self.log),
             "MEETING_ANALYZE_PROMPTS": str(self.prompts),
             "MEETING_ANALYZE_ME": "Joel",
+            "MEETING_ANALYZE_FOREGROUND": "1",
+            "TZ": "UTC",
             "OBSIDIAN_VAULT": str(self.vault),
             "MEETING_DIR": str(self.meeting),
             "MEETING_TRANSCRIPT": str(self.meeting / "transcript.md"),
@@ -315,13 +338,13 @@ class Errors(Base):
 
     def test_shipped_prompts_exist(self):
         for kind in ("notes", "action-items", "takeaways", "follow-up-email", "ask",
-                     "speakers", "since-last-time"):
+                     "speakers", "since-last-time", "notes.family", "notes.voice-note"):
             self.assertTrue((SHIPPED_PROMPTS / f"{kind}.md").read_text().startswith("# "), kind)
 
     def test_every_action_in_the_config_has_a_command_that_exists(self):
         config = (SHIPPED_PROMPTS.parent / "config.toml").read_text()
         for arg in ("notes", "action-items", "takeaways", "follow-up-email", "ask",
-                    "speakers", "set-vault"):
+                    "speakers", "set-vault", "type", "preview", "import"):
             self.assertIn(f'"~/.local/bin/meeting-analyze {arg}"', config)
 
 
@@ -499,6 +522,186 @@ class FollowsUp(Base):
         (self.log / "prompts").unlink()
         self.run_script("notes", FAKE_ANSWER="NEW")
         self.assertEqual((self.log / "prompts").read_text().count("====="), 1)
+
+
+class RecordingTypes(Base):
+    def type_file(self):
+        return self.meeting / ".meeting-analyze.json"
+
+    def test_a_meeting_uses_the_plain_notes_prompt(self):
+        self.run_script("notes", FAKE_ANSWER="x")
+        self.assertIn("Write notes.", (self.log / "prompt").read_text())
+
+    def test_set_type_then_notes_are_written_for_that_type(self):
+        self.run_script("notes", FAKE_ANSWER="MEETING NOTES")
+        r = self.run_script("type", FAKE_ZENITY="Family conversation")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(json.loads(self.type_file().read_text())["type"], "family")
+        self.assertIn("Family conversation", self.last_line(r.stdout))
+        self.run_script("notes", FAKE_ANSWER="FAMILY NOTES")
+        prompt = (self.log / "prompt").read_text()
+        shipped = (SHIPPED_PROMPTS / "notes.family.md").read_text().splitlines()[2]
+        self.assertIn(shipped, prompt)
+        text = self.the_note().read_text()
+        self.assertEqual(text.count("<!-- claude:notes -->"), 1)
+        self.assertIn("FAMILY NOTES", text)
+        self.assertNotIn("MEETING NOTES", text)
+
+    def test_the_type_dialog_marks_the_current_type(self):
+        self.type_file().write_text('{"type": "voice-note"}')
+        self.run_script("type", FAKE_ZENITY="Meeting")
+        args = (self.log / "zenity-args").read_text()
+        self.assertIn("TRUE Personal voice note", args)
+        self.assertIn("FALSE Meeting", args)
+        self.assertEqual(json.loads(self.type_file().read_text())["type"], "meeting")
+
+    def test_cancel_keeps_the_type(self):
+        r = self.run_script("type")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertFalse(self.type_file().exists())
+
+    def test_type_variants_are_not_analyses_of_their_own(self):
+        r = self.run_script("nope", FAKE_ANSWER="x")
+        self.assertNotIn("notes.family", r.stderr)
+
+
+class Imports(Base):
+    def memo(self, name="2026-02-10 11-32.m4a"):
+        d = self.tmp / "Voice Memos"
+        d.mkdir(exist_ok=True)
+        f = d / name
+        f.write_bytes(b"m4a")
+        return f
+
+    def meetings(self):
+        return sorted((self.home / "Documents/Meetings").glob("*"))
+
+    def test_an_imported_memo_becomes_a_meeting(self):
+        memo = self.memo()
+        r = self.run_script("import", "--type", "family", str(memo))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        [m] = self.meetings()
+        self.assertEqual(m.name, "202602101958 2026-02-10 11-32")
+        self.assertTrue((m / "audio.ogg").exists())
+        self.assertTrue((m / ".tracks/source.ogg").exists())
+        transcript = (m / "transcript.md").read_text()
+        self.assertTrue(transcript.startswith("# 2026-02-10 11-32\n"))
+        self.assertIn("- **Date:** 2026-02-10 19:58", transcript)
+        self.assertIn("**[00:04] Speaker 2:** Hi Grandma.", transcript)
+        manifest = json.loads(next(m.glob("*.meeting-recorder")).read_text())
+        self.assertEqual(manifest["imported"], "2026-02-10 11-32.m4a")
+        self.assertEqual(manifest["speakers"], ["Speaker 1", "Speaker 2"])
+        self.assertEqual(manifest["labels"], ["Speaker 1", "Speaker 2"])
+        self.assertEqual(manifest["format"], "mono")
+        self.assertEqual(manifest["language"], "en")
+        self.assertEqual(manifest["duration_secs"], 65)
+        self.assertEqual(manifest["started_at"], 1770753522)
+        self.assertEqual(manifest["title"], "2026-02-10 11-32")
+        self.assertEqual(json.loads((m / ".meeting-analyze.json").read_text())["type"], "family")
+        self.assertFalse((self.log / "prompt").exists())  # no Claude on import
+
+    def test_files_get_normal_permissions(self):
+        self.run_script("import", str(self.memo()))
+        [m] = self.meetings()
+        self.assertEqual((m / "transcript.md").stat().st_mode & 0o777, 0o644)
+        self.run_script("action-items", FAKE_ANSWER="x")
+        self.assertEqual(self.the_note().stat().st_mode & 0o777, 0o644)
+
+    def test_importing_the_same_memo_again_is_skipped(self):
+        memo = self.memo()
+        self.run_script("import", str(memo))
+        r = self.run_script("import", str(memo))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(len(self.meetings()), 1)
+        self.assertEqual((self.log / "transcribed").read_text().count("\n"), 1)
+        self.assertIn("skipped", r.stdout.lower())
+
+    def test_a_failed_memo_leaves_no_folder_and_the_rest_still_import(self):
+        bad, good = self.memo("broken.m4a"), self.memo("good.m4a")
+        self.run_script("import", str(bad), str(good))
+        names = [m.name for m in self.meetings()]
+        self.assertEqual(len(names), 1)
+        self.assertTrue(names[0].endswith(" good"))
+        self.assertIn("broken.m4a", (self.log / "notified").read_text())
+
+    def test_without_files_it_asks_for_them_and_the_type(self):
+        a, b = self.memo("a.m4a"), self.memo("b.m4a")
+        # One fake answers both dialogs: the picker reads it as files, the type dialog fails to match
+        # it and falls back to Meeting.
+        r = self.run_script("import", FAKE_ZENITY=f"{a}|{b}")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(len(self.meetings()), 2)
+        self.assertIn("--multiple", (self.log / "zenity-args").read_text())
+
+    def test_picker_cancelled_imports_nothing(self):
+        r = self.run_script("import")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(self.meetings(), [])
+
+    def test_the_default_type_is_meeting(self):
+        self.run_script("import", str(self.memo()))
+        [m] = self.meetings()
+        self.assertEqual(json.loads((m / ".meeting-analyze.json").read_text())["type"], "meeting")
+
+
+class Previews(Base):
+    def notes_md(self):
+        return self.meeting / "notes.md"
+
+    def test_no_note_yet(self):
+        r = self.run_script("preview", FAKE_ZENITY="Action items")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("no note", self.last_line(r.stderr).lower())
+
+    def test_a_section_shows_beside_the_transcript(self):
+        self.run_script("action-items", FAKE_ANSWER="- [ ] send the invoice")
+        self.run_script("notes", FAKE_ANSWER="Some notes")
+        r = self.run_script("preview", FAKE_ZENITY="Action items")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        shown = self.notes_md().read_text()
+        self.assertIn("send the invoice", shown)
+        self.assertNotIn("Some notes", shown)
+        offered = (self.log / "zenity-args").read_text()
+        self.assertIn("Meeting notes", offered)
+        self.assertNotIn("Transcript", offered)
+        self.assertIn(f"open {self.meeting}", (self.log / "opened").read_text())
+
+    def test_your_own_meeting_notes_stay_below_the_preview(self):
+        self.notes_md().write_text("Agenda: invoices\n")
+        self.run_script("action-items", FAKE_ANSWER="- [ ] first")
+        self.run_script("preview", FAKE_ZENITY="Action items")
+        self.run_script("action-items", FAKE_ANSWER="- [ ] second")
+        self.run_script("preview", FAKE_ZENITY="Action items")
+        shown = self.notes_md().read_text()
+        self.assertTrue(shown.rstrip().endswith("Agenda: invoices"))
+        self.assertIn("second", shown)
+        self.assertNotIn("first", shown)
+
+    def test_the_preview_is_one_plain_paragraph(self):
+        answer = "### Joel\n\n- [ ] **Send** the invoice\n\n- [x] Done thing\n\n**Bold** line"
+        self.run_script("action-items", FAKE_ANSWER=answer)
+        self.run_script("preview", FAKE_ZENITY="Action items")
+        preview = self.notes_md().read_text().strip()
+        self.assertNotIn("\n\n", preview)  # the panel dims every paragraph but one
+        self.assertNotIn("#", preview)
+        self.assertNotIn("**", preview)
+        self.assertIn("ACTION ITEMS", preview)
+        self.assertIn("☐ Send the invoice", preview)
+        self.assertIn("☑ Done thing", preview)
+
+    def test_hide_the_preview(self):
+        self.run_script("action-items", FAKE_ANSWER="- [ ] x")
+        self.run_script("preview", FAKE_ZENITY="Action items")
+        r = self.run_script("preview", FAKE_ZENITY="Hide the preview")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertFalse(self.notes_md().exists())
+
+    def test_hide_keeps_your_notes(self):
+        self.notes_md().write_text("Agenda: invoices\n")
+        self.run_script("action-items", FAKE_ANSWER="- [ ] x")
+        self.run_script("preview", FAKE_ZENITY="Action items")
+        self.run_script("preview", FAKE_ZENITY="Hide the preview")
+        self.assertEqual(self.notes_md().read_text(), "Agenda: invoices\n")
 
 
 if __name__ == "__main__":

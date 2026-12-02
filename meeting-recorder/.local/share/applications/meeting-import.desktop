@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Import Recordings
+Comment=Turn audio files (voice memos, calls) into Meeting Recorder meetings
+Exec=sh -c "~/.local/bin/meeting-analyze import"
+Icon=audio-x-generic
+Terminal=false
+Categories=Audio;Utility;
+Keywords=voice;memo;meeting;transcribe;import;

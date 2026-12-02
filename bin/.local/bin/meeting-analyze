@@ -14,6 +14,10 @@ Actions for Omarchy Meeting Recorder, in
 
 Commands: <kind> (any prompts/<kind>.md), ask (a question of your own, typed
 in a dialog), speakers (names the unnamed speakers, after you confirm them),
+preview (shows a section of the note in the recorder, beside the
+transcript), type (meeting, family conversation or personal voice note: picks
+prompts/<kind>.<type>.md when there is one), import [--type T] [files]
+(makes meetings of audio files, in the background when picked in a dialog),
 set-vault.
 
 meeting-analyze <kind> runs prompts/<kind>.md over the transcript through the
@@ -43,13 +47,17 @@ you meet with) go into every prompt when they exist.
 
 Test: ~/dotfiles/setup/tests/meeting-analyze.test.sh
 """
+import fcntl
 import json
 import os
+import shutil
+import time
 import re
 import subprocess
 import sys
 import tempfile
 import urllib.parse
+from datetime import datetime
 from pathlib import Path
 
 NOTES_FOLDER = "voice/Omarchy Meeting Recorder"
@@ -61,6 +69,13 @@ ORDER = ["since-last-time", "notes", "action-items", "takeaways", "custom",
 # Prompts that are not analyses of their own.
 SPECIAL = {"ask", "speakers", "since-last-time"}
 HISTORY_SIZE = 10
+# Recording types: they change which prompt writes the notes, nothing else.
+TYPES = {"meeting": "Meeting", "family": "Family conversation", "voice-note": "Personal voice note"}
+TYPE_FILE = ".meeting-analyze.json"
+PREVIEW_MARK = "──────── Preview from Obsidian ────────"
+AUDIO = ["m4a", "mp3", "wav", "flac", "ogg", "opus", "aac", "mp4", "mov", "webm", "mkv"]
+LANGUAGE_CODES = {"English": "en", "Dutch": "nl", "German": "de", "French": "fr",
+                  "Spanish": "es", "Italian": "it", "Portuguese": "pt"}
 UNNAMED = re.compile(r"^(You|Remote|Room|Speaker|Unknown)( \d+)?$")
 
 
@@ -302,6 +317,9 @@ def put_section(text, kind, heading, body):
 def write_atomically(path, text):
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".meeting-analyze-")
+    umask = os.umask(0)
+    os.umask(umask)
+    os.fchmod(fd, 0o666 & ~umask)  # like any new file, not mkstemp's 0600
     with os.fdopen(fd, "w") as f:
         f.write(text)
     os.replace(tmp, path)
@@ -429,14 +447,55 @@ def check_quotes(answer, transcript):
 # --- running an analysis -------------------------------------------------------
 
 def known_kinds():
-    return sorted(p.stem for p in prompts_dir().glob("*.md") if p.stem not in SPECIAL)
+    return sorted(p.stem for p in prompts_dir().glob("*.md")
+                  if p.stem not in SPECIAL and "." not in p.stem)
 
 
-def prompt_file(kind):
+def prompt_file(kind, recording_type=None):
     file = prompts_dir() / f"{kind}.md"
     if not kind or not file.is_file():
         raise Failure(f"Unknown analysis {kind!r}; known: {' '.join(known_kinds()) or 'none'}")
-    return file
+    variant = prompts_dir() / f"{kind}.{recording_type}.md"
+    return variant if recording_type and variant.is_file() else file
+
+
+# --- recording types ------------------------------------------------------------
+
+def meeting_type(folder):
+    try:
+        kind = json.loads((Path(folder) / TYPE_FILE).read_text()).get("type")
+    except (OSError, ValueError, AttributeError):
+        return "meeting"
+    return kind if kind in TYPES else "meeting"
+
+
+def save_type(folder, kind):
+    write_atomically(Path(folder) / TYPE_FILE, json.dumps({"type": kind}) + "\n")
+
+
+def choose_type(current, title):
+    """The type picked in a dialog; None when cancelled."""
+    rows = []
+    for key, label in TYPES.items():
+        rows += ["TRUE" if key == current else "FALSE", label]
+    picked = subprocess.run(
+        ["zenity", "--list", "--radiolist", "--title", title, "--text",
+         "Only changes how Claude writes the notes", "--column", "", "--column", "Type",
+         "--hide-header", "--width", "400", "--height", "260", *rows],
+        capture_output=True, text=True)
+    if picked.returncode != 0:
+        return None
+    label = picked.stdout.strip()
+    return next((k for k, v in TYPES.items() if v == label), "meeting")
+
+
+def set_type():
+    meeting = Meeting()
+    kind = choose_type(meeting_type(meeting.dir), f"Recording type: {meeting.title}")
+    if kind is None:
+        raise Failure("Cancelled")
+    save_type(meeting.dir, kind)
+    print(f"Recording type: {TYPES[kind]} · run Meeting notes again to rewrite them")
 
 
 def heading_of(instructions, fallback):
@@ -452,8 +511,9 @@ def finish(vault, note, answer, what, bad):
 
 
 def analyse(kind):
-    file = prompt_file(kind)
+    prompt_file(kind)
     meeting = Meeting()
+    file = prompt_file(kind, meeting_type(meeting.dir))
     vault = find_vault()
     instructions = file.read_text()
     heading = heading_of(instructions, kind)
@@ -658,10 +718,286 @@ def name_speakers():
     print("Named " + ", ".join(f"{k} as {v}" for k, v in renames.items()))
 
 
-def main(args):
-    commands = {"set-vault": set_vault, "ask": ask_anything, "speakers": name_speakers}
+# --- preview in the recorder --------------------------------------------------------
+
+def note_sections(text):
+    return [(m.group(1), m.group(2).strip(), m.group(0))
+            for m in re.finditer(r"<!-- claude:([\w-]+) -->\n## ([^\n]+)\n(?:.*?)<!-- /claude:\1 -->",
+                                 text, re.S)
+            if m.group(1) not in ("chapters", "transcript", "next-meeting")]
+
+
+def preview():
+    meeting = Meeting()
+    vault = find_vault()
+    note = find_note(vault / NOTES_FOLDER, meeting)
+    if note is None:
+        raise Failure("No note for this meeting yet: run an analysis first")
+    sections = note_sections(note.read_text())
+    notes_md = meeting.dir / "notes.md"
+    current = notes_md.read_text() if notes_md.exists() else ""
+    mine, sep = your_notes(current)
+    hide = "Hide the preview"
+    rows = [h for _, h, _ in sections] + ([hide] if sep else [])
+    if not rows:
+        raise Failure("The note has no sections to preview yet")
+    picked = subprocess.run(
+        ["zenity", "--list", "--title", f"Preview: {meeting.title}", "--text",
+         "Shown in the side panel, from your Obsidian note", "--column", "Section",
+         "--hide-header", "--width", "420", "--height", "360", *rows],
+        capture_output=True, text=True)
+    choice = picked.stdout.strip()
+    if picked.returncode != 0 or not choice:
+        raise Failure("Cancelled")
+    if choice == hide:
+        if mine:
+            write_atomically(notes_md, mine + "\n")
+        elif notes_md.exists():
+            notes_md.unlink()
+        message = "Preview hidden"
+    else:
+        block = next(b for _, h, b in sections if h == choice)
+        body = re.sub(r"^<!-- /?claude:[\w-]+ -->\n?", "", block, flags=re.M).strip()
+        # First, so the cursor (and the panel's light) starts on it.
+        write_atomically(notes_md, f"{PREVIEW_MARK}\n{plain(body)}\n" + (f"\n{mine}\n" if mine else ""))
+        message = f"Showing {choice} beside the transcript"
+    reopen(meeting.dir)
+    print(message)
+
+
+def your_notes(text):
+    """The meeting notes in notes.md without our preview, and whether there was one."""
+    if text.startswith(PREVIEW_MARK):
+        _, _, rest = text.partition("\n\n")  # the preview is one paragraph
+        return rest.strip(), True
+    if PREVIEW_MARK in text:  # older layout: the preview below the notes
+        return text.split(PREVIEW_MARK, 1)[0].rstrip(), True
+    return text.rstrip(), False
+
+
+def plain(markdown):
+    """Markdown as plain text in one paragraph: the notes panel shows text as
+    it is and dims every paragraph but the one with the cursor."""
+    out = []
+    for line in markdown.splitlines():
+        line = line.rstrip()
+        if not line.strip():
+            continue
+        m = re.match(r"^(#{1,6})\s+(.*)", line)
+        if m:
+            level, text = len(m.group(1)), m.group(2)
+            line = text.upper() if level <= 2 else f"▸ {text}"
+        line = re.sub(r"^(\s*)[-*+] \[ \] ", r"\1☐ ", line)
+        line = re.sub(r"^(\s*)[-*+] \[[xX]\] ", r"\1☑ ", line)
+        line = re.sub(r"^(\s*)[-*+] ", r"\1• ", line)
+        line = re.sub(r"^>\s?", "", line)
+        line = re.sub(r"\*\*(.+?)\*\*|__(.+?)__", lambda m: m.group(1) or m.group(2), line)
+        line = line.replace("`", "")
+        out.append(line)
+    return "\n".join(out)
+
+
+def reopen(folder):
+    """Opens the meeting again in the recorder, which shows its notes.md."""
     try:
-        if args and args[0] in commands:
+        p = subprocess.Popen(["omarchy-meeting-recorder", str(folder)], start_new_session=True,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        p.wait(timeout=3)
+    except subprocess.TimeoutExpired:
+        pass  # the app was not running and has just started with it
+    except OSError:
+        pass
+
+
+# --- importing audio files ------------------------------------------------------------
+
+def meetings_dir():
+    return home() / "Documents/Meetings"
+
+
+def safe_name(text):
+    cleaned = re.sub(r'[/\\:*?"<>|]', "-", text).strip(" .")
+    return cleaned or "Imported audio"
+
+
+def created_at(path):
+    """When the recording was made: its creation_time tag, else the file's date."""
+    r = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format_tags=creation_time",
+                        "-of", "default=nw=1:nk=1", str(path)], capture_output=True, text=True)
+    stamp = r.stdout.strip().splitlines()[0] if r.returncode == 0 and r.stdout.strip() else ""
+    try:
+        return int(datetime.fromisoformat(stamp.replace("Z", "+00:00")).timestamp())
+    except ValueError:
+        return int(path.stat().st_mtime)
+
+
+def already_imported(name, started_at):
+    for manifest in meetings_dir().glob("*/*.meeting-recorder"):
+        try:
+            data = json.loads(manifest.read_text())
+        except (OSError, ValueError):
+            continue
+        if data.get("imported") == name and data.get("started_at") == started_at:
+            return manifest.parent
+    return None
+
+
+def configured_model():
+    config = config_home() / "omarchy-meeting-recorder/config.toml"
+    try:
+        for line in config.read_text().splitlines():
+            key, sep, value = line.partition("=")
+            if sep and key.strip() == "model":
+                return value.split("#")[0].strip().strip('"') or "large-v3-turbo"
+    except OSError:
+        pass
+    return "large-v3-turbo"
+
+
+def ffmpeg(*args):
+    r = subprocess.run(["ffmpeg", "-v", "error", "-y", "-nostdin", *map(str, args)],
+                       capture_output=True, text=True)
+    if r.returncode != 0:
+        raise Failure((r.stderr.strip() or "ffmpeg failed").splitlines()[-1])
+
+
+def import_one(path, kind):
+    """Makes a meeting of one audio file, as the app's own import does.
+    Returns its folder, or None when it was imported before."""
+    started_at = created_at(path)
+    if already_imported(path.name, started_at):
+        return None
+    title = path.stem
+    stamp = time.strftime("%Y%m%d%H%M", time.localtime(started_at))
+    out = meetings_dir() / f"{stamp} {safe_name(title)}"
+    n = 2
+    while out.exists():
+        out = meetings_dir() / f"{stamp} {safe_name(f'{title} {n}')}"
+        n += 1
+    (out / ".tracks").mkdir(parents=True)
+    try:
+        source = out / ".tracks/source.ogg"
+        ffmpeg("-i", path, "-vn", "-ac", "1", "-c:a", "libopus", "-b:a", "48k", source)
+        ffmpeg("-i", path, "-vn", "-ac", "1", "-af",
+               "loudnorm=I=-18:TP=-2,alimiter=limit=0.9:level=disabled", "-ar", "48000",
+               "-c:a", "libopus", "-b:a", "64k", out / "audio.ogg")
+        r = subprocess.run(["omarchy-meeting-recorder", "transcribe-file", str(source),
+                            "--language", "auto"], capture_output=True, text=True)
+        if r.returncode != 0 or not r.stdout.strip():
+            raise Failure((r.stderr.strip() or "transcription failed").splitlines()[-1])
+        markdown = r.stdout
+        when = time.strftime("%Y-%m-%d %H:%M", time.localtime(started_at))
+        markdown = re.sub(r"\A# .*", lambda _: f"# {title}", markdown, count=1)
+        markdown = re.sub(r"^- \*\*Date:\*\* .*$", lambda _: f"- **Date:** {when}", markdown,
+                          count=1, flags=re.M)
+        m = re.search(r"^- \*\*Duration:\*\* ([\d:]+)", markdown, re.M)
+        duration = seconds(m.group(1)) if m else 0
+        m = re.search(r"^- \*\*Language:\*\* (.+)$", markdown, re.M)
+        language = LANGUAGE_CODES.get(m.group(1).strip(), "auto") if m else "auto"
+        speakers = list(dict.fromkeys(t.group(2) for t in TURN.finditer(markdown)))
+        write_atomically(out / "transcript.md", markdown)
+        manifest = {
+            "app": "omarchy-meeting-recorder", "chapters": [], "chapters_by": None,
+            "duration_secs": duration, "format": "mono", "imported": path.name,
+            "labels": speakers, "language": language, "model": configured_model(),
+            "speaker_count": None, "speakers": speakers, "started_at": started_at,
+            "title": title, "version": 1,
+        }
+        write_atomically(out / f"{safe_name(title)}.meeting-recorder",
+                         json.dumps(manifest, indent=2, ensure_ascii=False) + "\n")
+        save_type(out, kind)
+    except BaseException:
+        shutil.rmtree(out, ignore_errors=True)
+        raise
+    return out
+
+
+def notify(summary, body=""):
+    try:
+        subprocess.run(["notify-send", "-a", "Meeting Recorder", summary, body], timeout=5,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+def import_files(args):
+    kind, files, it = None, [], iter(args)
+    for a in it:
+        if a == "--type":
+            kind = next(it, None)
+            if kind not in TYPES:
+                raise Failure(f"--type is one of {', '.join(TYPES)}")
+        else:
+            files.append(Path(os.path.expanduser(a)))
+    picked_here = not files
+    if picked_here:
+        start = home() / "Dropbox/Apps/Voice Memos"
+        r = subprocess.run(
+            ["zenity", "--file-selection", "--multiple", "--separator=|",
+             "--title", "Import audio files as meetings",
+             f"--filename={start if start.is_dir() else home()}/",
+             "--file-filter", "Audio and video | " + " ".join(f"*.{e} *.{e.upper()}" for e in AUDIO),
+             "--file-filter", "All files | *"],
+            capture_output=True, text=True)
+        files = [Path(f) for f in r.stdout.strip().split("|") if f] if r.returncode == 0 else []
+        if not files:
+            raise Failure("Cancelled")
+    if kind is None:
+        kind = choose_type("meeting", f"What are these {len(files)} recordings?") \
+            if picked_here else "meeting"
+        if kind is None:
+            raise Failure("Cancelled")
+    missing = [f for f in files if not f.is_file()]
+    if missing:
+        raise Failure(f"Not a file: {missing[0]}")
+
+    if picked_here and not os.environ.get("MEETING_ANALYZE_FOREGROUND"):
+        script = str(Path(sys.argv[0]).resolve())
+        subprocess.run(["systemd-run", "--user", "--collect", "--quiet", "--nice=10",
+                        f"--unit=meeting-import-{int(time.time())}",
+                        f"--setenv=PATH={os.environ.get('PATH', '')}",
+                        script, "import", "--type", kind, *map(str, files)], check=False)
+        print(f"Importing {len(files)} file{'s' if len(files) != 1 else ''} as "
+              f"{TYPES[kind].lower()} in the background; a notification says when it's done")
+        return
+
+    lock = state_home() / "meeting-analyze/import.lock"
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    with open(lock, "w") as held:
+        fcntl.flock(held, fcntl.LOCK_EX)  # one import at a time; the next one waits
+        notify(f"Importing {len(files)} recording{'s' if len(files) != 1 else ''}",
+               ", ".join(f.name for f in files[:5]) + (" …" if len(files) > 5 else ""))
+        done, skipped, failed = [], [], []
+        for i, f in enumerate(files, 1):
+            print(f"[{i}/{len(files)}] {f.name}", flush=True)
+            try:
+                out = import_one(f, kind)
+            except Failure as e:
+                failed.append(f.name)
+                notify(f"Could not import {f.name}", str(e))
+                print(f"  failed: {e}", file=sys.stderr)
+                continue
+            if out is None:
+                skipped.append(f.name)
+                print("  skipped: imported before")
+            else:
+                done.append(out)
+                print(f"  {out}")
+    summary = f"Imported {len(done)}" + (f", skipped {len(skipped)} imported before" if skipped else "") \
+        + (f", {len(failed)} failed" if failed else "")
+    notify(summary, "Open them in Meeting Recorder (Ctrl+F finds them)" if done else "")
+    print(summary)
+    if failed:
+        raise Failure(f"{len(failed)} failed: {', '.join(failed)}")
+
+
+def main(args):
+    commands = {"set-vault": set_vault, "ask": ask_anything, "speakers": name_speakers,
+                "type": set_type, "preview": preview}
+    try:
+        if args[:1] == ["import"]:
+            import_files(args[1:])
+        elif args and args[0] in commands:
             commands[args[0]]()
         else:
             analyse(args[0] if args else "")
