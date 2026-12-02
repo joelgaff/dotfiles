@@ -19,7 +19,10 @@ transcript), recordings (pick any past recording and open it in the recorder), t
 prompts/<kind>.<type>.md when there is one), import [--type T] [files]
 (makes meetings of audio files, in the background when picked in a dialog),
 set-vault, handoff [--all] (copies the meeting folder, or every meeting, to
-the archive and checks the copy; no Claude).
+the archive and checks the copy; no Claude), prune [--yes] (lists the
+meetings whose copy on this machine can go, and with --yes removes them: in
+the archive byte for byte, and 30 days old, or 7 days old once the archive
+machine's own backup has run since).
 
 The archive is the one home of every recording: `host:folder` (over ssh) or
 a folder, in ~/.config/meeting-analyze/archive (per machine, outside
@@ -1169,6 +1172,72 @@ def handoff(args):
         print(f"Copied to the archive, verified ({size(folder)})")
 
 
+TIME_MACHINE = ".config/omarchy/plugins/jankeesvw.time-machine/bin/omarchy-time-machine"
+DAY = 86400
+
+
+def last_touched(folder):
+    """When the meeting was recorded or last changed here, whichever is later."""
+    times = [f.stat().st_mtime for f in folder.rglob("*") if f.is_file()]
+    try:
+        times.append(datetime.strptime(folder.name[:12], "%Y%m%d%H%M").timestamp())
+    except ValueError:
+        pass
+    return max(times)
+
+
+def last_backup(host):
+    """When the archive machine's own backup last succeeded, or 0 if it does not say."""
+    tool = TIME_MACHINE if host else str(home() / TIME_MACHINE)
+    try:
+        status = json.loads(at_archive(host, tool, "status", "--json"))
+        return max(datetime.fromisoformat(d["last_success_at"]).timestamp()
+                   for d in status["destinations"] if d.get("last_success_at"))
+    except (Failure, OSError, ValueError, KeyError, TypeError):
+        return 0
+
+
+def archived_at(host, root, name):
+    """When the archive's copy was last written."""
+    out = at_archive(host, "find", f"{root}/{name}", "-printf", "%C@\\n")
+    return max(float(line) for line in out.split())
+
+
+def removable():
+    """Meetings whose copy here can go: in the archive byte for byte, and 30
+    days old, or 7 days old with the archive backed up since it got them."""
+    host, root = archive()
+    now, backup, found = time.time(), None, []
+    for manifest in sorted(meetings_dir().glob("*/*.meeting-recorder")):
+        folder = manifest.parent
+        age = now - last_touched(folder)
+        if folder in found or age < 7 * DAY or not in_archive(folder):
+            continue
+        if age < 30 * DAY:
+            backup = last_backup(host) if backup is None else backup
+            if backup <= archived_at(host, root, folder.name):
+                continue
+        found.append(folder)
+    return found
+
+
+def prune(args):
+    found = removable()
+    if not found:
+        print("Nothing to remove")
+        return
+    count = f"{len(found)} meeting{'' if len(found) == 1 else 's'}"
+    for folder in found:
+        print(f"{folder.name} ({size(folder)})")
+    if args != ["--yes"]:
+        print(f"{count} can be removed from this machine (prune --yes); the archive keeps them")
+        return
+    for folder in found:
+        shutil.rmtree(folder)
+    notify(f"Removed {count} from this machine", "\n".join(f.name for f in found))
+    print(f"Removed {count} from this machine")
+
+
 def main(args):
     commands = {"set-vault": set_vault, "ask": ask_anything, "speakers": name_speakers,
                 "type": set_type, "preview": preview, "recordings": recordings}
@@ -1177,6 +1246,8 @@ def main(args):
             import_files(args[1:])
         elif args[:1] == ["handoff"]:
             handoff(args[1:])
+        elif args[:1] == ["prune"]:
+            prune(args[1:])
         elif args and args[0] in commands:
             commands[args[0]]()
         else:

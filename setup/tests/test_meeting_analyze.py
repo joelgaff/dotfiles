@@ -802,7 +802,7 @@ exit 0
 """
 
 
-class HandsOff(Base):
+class Archive(Base):
     def setUp(self):
         super().setUp()
         self.archive = self.tmp / "archive/meetings"
@@ -824,6 +824,8 @@ class HandsOff(Base):
     def copied(self):
         return self.archive / self.meeting.name
 
+
+class HandsOff(Archive):
     def test_the_meeting_folder_is_copied_to_the_archive(self):
         r = self.run_script("handoff")
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -927,6 +929,123 @@ class HandsOff(Base):
         self.assertEqual(r.returncode, 1)
         self.assertTrue((self.archive / "202612011000 Two/x.meeting-recorder").exists())
         self.assertIn("202612010900 One", r.stderr)
+
+
+# The archive machine's backup tool: when its last backup succeeded.
+FAKE_TIME_MACHINE = """#!/bin/bash
+[ -n "${FAKE_BACKUP:-}" ] || exit 1
+echo '{"destinations":[{"name":"nas","last_success_at":null},{"name":"nas2","last_success_at":"'"$FAKE_BACKUP"'"}]}'
+"""
+
+
+class Prunes(Archive):
+    def setUp(self):
+        super().setUp()
+        self.mine = self.home / "Documents/Meetings"
+        tool = self.home / ".config/omarchy/plugins/jankeesvw.time-machine/bin/omarchy-time-machine"
+        tool.parent.mkdir(parents=True)
+        tool.write_text(FAKE_TIME_MACHINE)
+        tool.chmod(0o755)
+
+    def recorded(self, days_ago, title="Call", archived=True):
+        import time
+        then = time.time() - days_ago * 86400
+        folder = self.mine / f"{time.strftime('%Y%m%d%H%M', time.gmtime(then))} {title}"
+        folder.mkdir(parents=True)
+        for name in ("transcript.md", f"{title}.meeting-recorder", "audio.ogg"):
+            (folder / name).write_text(name)
+            os.utime(folder / name, (then, then))
+        if archived:
+            r = self.run_script("handoff", MEETING_DIR=str(folder))
+            self.assertEqual(r.returncode, 0, r.stderr)
+        return folder
+
+    def prune(self, *args, **env):
+        return self.run_script("prune", *args, MEETING_DIR=None, MEETING_TRANSCRIPT=None, **env)
+
+    def later(self, hours=1):
+        import time
+        return time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime(time.time() + hours * 3600))
+
+    def test_without_yes_it_only_lists(self):
+        old = self.recorded(31)
+        r = self.prune()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(old.name, r.stdout)
+        self.assertIn("1 meeting can be removed from this machine", self.last_line(r.stdout))
+        self.assertTrue(old.exists())
+
+    def test_after_30_days_a_meeting_in_the_archive_is_removed(self):
+        old = self.recorded(31)
+        r = self.prune("--yes")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertFalse(old.exists())
+        self.assertEqual((self.archive / old.name / "audio.ogg").read_text(), "audio.ogg")
+        self.assertEqual(self.last_line(r.stdout), "Removed 1 meeting from this machine")
+        self.assertIn(old.name, (self.log / "notified").read_text())
+
+    def test_a_meeting_that_is_not_in_the_archive_stays(self):
+        missing = self.recorded(40, "Never copied", archived=False)
+        changed = self.recorded(40, "Changed since")
+        (changed / "transcript.md").write_text("edited")
+        os.utime(changed / "transcript.md", (0, 0))
+        r = self.prune("--yes")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(missing.exists())
+        self.assertTrue(changed.exists())
+        self.assertEqual(self.last_line(r.stdout), "Nothing to remove")
+
+    def test_after_7_days_it_goes_once_the_archive_has_been_backed_up(self):
+        week = self.recorded(8)
+        r = self.prune("--yes", FAKE_BACKUP=self.later())
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertFalse(week.exists())
+
+    def test_a_backup_from_before_the_copy_does_not_count(self):
+        week = self.recorded(8)
+        self.prune("--yes", FAKE_BACKUP=self.later(-1))
+        self.assertTrue(week.exists())
+
+    def test_without_word_of_a_backup_it_waits_the_30_days(self):
+        week = self.recorded(8)
+        self.prune("--yes")
+        self.assertTrue(week.exists())
+
+    def test_the_first_7_days_nothing_goes(self):
+        new = self.recorded(3)
+        self.prune("--yes", FAKE_BACKUP=self.later())
+        self.assertTrue(new.exists())
+
+    def test_a_meeting_you_worked_on_this_week_stays(self):
+        old = self.recorded(31)
+        (old / "notes.md").write_text("new thoughts")
+        self.run_script("handoff", MEETING_DIR=str(old))
+        self.prune("--yes", FAKE_BACKUP=self.later())
+        self.assertTrue(old.exists())
+
+    def test_a_folder_that_is_not_a_finished_meeting_stays(self):
+        odd = self.mine / "200001010000 No manifest"
+        odd.mkdir(parents=True)
+        self.prune("--yes")
+        self.assertTrue(odd.exists())
+
+    def test_over_ssh(self):
+        self.fake("ssh", FAKE_SSH)
+        self.archive = self.home / "Audio/meetings"
+        self.use_archive("homeserver:Audio/meetings")
+        week = self.recorded(8)
+        r = self.prune("--yes", FAKE_BACKUP=self.later())
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertFalse(week.exists())
+        self.assertTrue((self.archive / week.name / "audio.ogg").exists())
+
+    def test_an_unreachable_archive_removes_nothing(self):
+        old = self.recorded(31)
+        self.fake("ssh", FAKE_SSH)
+        self.use_archive("homeserver:Audio/meetings")
+        r = self.prune("--yes", FAKE_SSH_DOWN="1")
+        self.assertEqual(r.returncode, 1)
+        self.assertTrue(old.exists())
 
 
 class Shipped(unittest.TestCase):
