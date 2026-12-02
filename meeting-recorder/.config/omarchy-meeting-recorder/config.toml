@@ -3,8 +3,10 @@
 # Actions: https://github.com/jankeesvw/omarchy-meeting-recorder/blob/main/docs/actions.md
 #
 # The Claude actions run ~/.local/bin/meeting-analyze <kind>, which sends the
-# transcript to Claude with prompts/<kind>.md and saves the answer to
-# <meeting>/analysis/<kind>.md. A new prompt file + an entry here = a new action.
+# transcript to Claude with prompts/<kind>.md and files the answer in the
+# meeting's note in your Obsidian vault (voice/Omarchy Meeting Recorder/).
+# A new prompt file + an entry here = a new action.
+# Each machine picks its vault once with "Set Obsidian vault for this machine".
 
 [[action]]
 name = "Meeting notes (Claude)"
@@ -17,3 +19,7 @@ command = "~/.local/bin/meeting-analyze action-items"
 [[action]]
 name = "Key takeaways (Claude)"
 command = "~/.local/bin/meeting-analyze takeaways"
+
+[[action]]
+name = "Set Obsidian vault for this machine"
+command = "~/.local/bin/meeting-analyze set-vault"

@@ -1,73 +1,348 @@
-#!/usr/bin/env bash
-# Runs one of the prompts in ~/.config/omarchy-meeting-recorder/prompts over a
-# meeting's transcript through the default agent (Claude), Plaud-style: meeting
-# notes, action items, takeaways. The answer goes to
-# <meeting>/analysis/<kind>.md, to the clipboard, and opens in Typora.
-#
-# A Meeting Recorder action, in ~/.config/omarchy-meeting-recorder/config.toml:
-#
-#   [[action]]
-#   name = "Action items (Claude)"
-#   command = "~/.local/bin/meeting-analyze action-items"
-#
-# <kind> is a prompt file's name without .md: add a file there and an action
-# for it, and you have a new analysis. The transcript goes to Claude's servers.
-#
-#   MEETING_ANALYZE_OPEN=0      don't open the result
-#   MEETING_ANALYZE_VIEWER=cmd  open it with cmd instead of Typora
-#   MEETING_ANALYZE_PROMPTS=dir read prompts from dir
-#
-# Test: ~/dotfiles/setup/tests/meeting-analyze.test.sh
-set -euo pipefail
+#!/usr/bin/python3
+"""Claude analyses of a meeting, filed in your Obsidian vault.
 
-kind="${1:-}"
-: "${MEETING_TRANSCRIPT:?run this as a Meeting Recorder action: omarchy-meeting-recorder action \"<name>\" <meeting folder>}"
-prompts="${MEETING_ANALYZE_PROMPTS:-${XDG_CONFIG_HOME:-$HOME/.config}/omarchy-meeting-recorder/prompts}"
+Actions for Omarchy Meeting Recorder, in
+~/.config/omarchy-meeting-recorder/config.toml:
 
-if [ -z "$kind" ] || [ ! -f "$prompts/$kind.md" ]; then
-  known=$(cd "$prompts" 2>/dev/null && ls -1 *.md 2>/dev/null | sed 's/\.md$//' | paste -sd ' ' -)
-  echo "Unknown analysis '${kind}'; prompts in $prompts: ${known:-none}" >&2
-  exit 1
-fi
+    [[action]]
+    name = "Action items (Claude)"
+    command = "~/.local/bin/meeting-analyze action-items"
 
-speakers=$(printf '%s' "${MEETING_SPEAKERS:-}" | paste -sd ',' - | sed 's/,/, /g')
-minutes=$(( (${MEETING_DURATION:-0} + 30) / 60 ))
-prompt="$(cat "$prompts/$kind.md")
+    [[action]]
+    name = "Set Obsidian vault for this machine"
+    command = "~/.local/bin/meeting-analyze set-vault"
 
-The meeting: \"${MEETING_TITLE:-}\", ${MEETING_DATE:-}, ${minutes} minutes.
-Speakers: ${speakers:-unknown}. \"You\" or \"Joel\" is Joel, who recorded it.
-The transcript follows on stdin. Answer in Markdown only, no preamble."
+meeting-analyze <kind> runs prompts/<kind>.md over the transcript through the
+default agent (`omarchy-meeting-recorder ask`, i.e. Claude: the transcript
+leaves the machine) and writes the answer into one note per meeting at
+<vault>/voice/Omarchy Meeting Recorder/<date> <title>.md. Each analysis owns
+a section between <!-- claude:<kind> --> markers and a re-run replaces only
+that; anything you write outside the markers is yours and is kept. The
+chapters and transcript are refreshed each run. The note is found again by
+its `recording:` property, so it can be renamed.
 
-if ! answer=$(omarchy-meeting-recorder ask "$prompt" < "$MEETING_TRANSCRIPT"); then
-  exit 1 # its reason is already on stderr, as the last line
-fi
-if [ -z "${answer//[[:space:]]/}" ]; then
-  echo "Claude gave an empty answer" >&2
-  exit 1
-fi
+The vault: $OBSIDIAN_VAULT, else the path in ~/.config/meeting-analyze/vault
+(per machine, outside dotfiles), else the only vault Obsidian knows (saved).
+`meeting-analyze set-vault` picks one.
 
-# The heading of the prompt file names the analysis, else the kind does.
-label=$(sed -n '1s/^# *//p' "$prompts/$kind.md")
-label="${label:-$kind}"
+From the vault, Z/meeting-recorder/context.md (about you) and people.md (who
+you meet with) go into every prompt when they exist.
 
-dir="${MEETING_DIR:-$PWD}/analysis"
-mkdir -p "$dir"
-out="$dir/$kind.md"
-tmp=$(mktemp "$dir/.$kind.XXXXXX")
-{
-  printf '# %s: %s\n\n' "${MEETING_TITLE:-Meeting}" "$label"
-  printf '_%s · %s min · %s_\n\n' "${MEETING_DATE:-}" "$minutes" "${speakers:-}"
-  printf '%s\n' "$answer"
-} > "$tmp"
-mv "$tmp" "$out"
+  MEETING_ANALYZE_PROMPTS=dir  prompts from dir
+  MEETING_ANALYZE_ME=name      you, left out of the people links (default:
+                               git user.name)
 
-if command -v wl-copy >/dev/null; then
-  printf '%s\n' "$answer" | wl-copy 2>/dev/null || true
-fi
+Test: ~/dotfiles/setup/tests/meeting-analyze.test.sh
+"""
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import urllib.parse
+from pathlib import Path
 
-if [ "${MEETING_ANALYZE_OPEN:-1}" != 0 ]; then
-  viewer="${MEETING_ANALYZE_VIEWER:-$(command -v typora || echo xdg-open)}"
-  setsid -f $viewer "$out" >/dev/null 2>&1 < /dev/null || true
-fi
+NOTES_FOLDER = "voice/Omarchy Meeting Recorder"
+CONTEXT_FOLDER = "Z/meeting-recorder"
+SET_VAULT = "Set Obsidian vault for this machine"
+# Where each section goes in the note; anything unknown goes before chapters.
+ORDER = ["since-last-time", "notes", "action-items", "takeaways", "custom",
+         "follow-up-email", "chapters", "transcript"]
+UNNAMED = re.compile(r"^(You|Remote|Room|Speaker|Unknown)( \d+)?$")
 
-echo "$label copied, saved to analysis/$kind.md"
+
+class Failure(Exception):
+    """Shown to the user as the last line of stderr."""
+
+
+def home():
+    return Path(os.environ.get("HOME") or Path.home())
+
+
+def config_home():
+    return Path(os.environ.get("XDG_CONFIG_HOME") or home() / ".config")
+
+
+def prompts_dir():
+    return Path(os.environ.get("MEETING_ANALYZE_PROMPTS")
+                or config_home() / "omarchy-meeting-recorder/prompts")
+
+
+# --- the vault ---------------------------------------------------------------
+
+def saved_vault_file():
+    return config_home() / "meeting-analyze/vault"
+
+
+def obsidian_vaults():
+    try:
+        data = json.loads((config_home() / "obsidian/obsidian.json").read_text())
+    except (OSError, ValueError):
+        return []
+    paths = [Path(v["path"]) for v in data.get("vaults", {}).values() if v.get("path")]
+    return [p for p in paths if p.is_dir()]
+
+
+def save_vault(path):
+    f = saved_vault_file()
+    f.parent.mkdir(parents=True, exist_ok=True)
+    f.write_text(f"{path}\n")
+
+
+def find_vault():
+    if os.environ.get("OBSIDIAN_VAULT"):
+        vault = Path(os.path.expanduser(os.environ["OBSIDIAN_VAULT"]))
+        if not vault.is_dir():
+            raise Failure(f"OBSIDIAN_VAULT {vault} is not a folder")
+        return vault
+    f = saved_vault_file()
+    if f.exists():
+        vault = Path(os.path.expanduser(f.read_text().strip()))
+        if vault.is_dir():
+            return vault
+        raise Failure(f"The vault {vault} is gone; run {SET_VAULT}")
+    vaults = obsidian_vaults()
+    if len(vaults) == 1:
+        save_vault(vaults[0])
+        return vaults[0]
+    raise Failure(f"Which Obsidian vault? Run {SET_VAULT}")
+
+
+def set_vault():
+    vaults = obsidian_vaults()
+    args = ["zenity", "--list", "--title", SET_VAULT, "--text", "Meeting notes go to this vault",
+            "--column", "Vault", "--hide-header", "--width", "500", "--height", "300"]
+    other = "Another folder…"
+    picked = subprocess.run(args + [str(v) for v in vaults] + [other],
+                            capture_output=True, text=True)
+    choice = picked.stdout.strip()
+    if picked.returncode != 0 or not choice:
+        raise Failure("Cancelled")
+    if choice == other:
+        picked = subprocess.run(["zenity", "--file-selection", "--directory", "--title", SET_VAULT],
+                                capture_output=True, text=True)
+        choice = picked.stdout.strip()
+        if picked.returncode != 0 or not choice:
+            raise Failure("Cancelled")
+    if not Path(choice).is_dir():
+        raise Failure(f"{choice} is not a folder")
+    save_vault(choice)
+    print(f"Meeting notes go to {Path(choice).name}")
+
+
+# --- the meeting -------------------------------------------------------------
+
+class Meeting:
+    def __init__(self):
+        if not os.environ.get("MEETING_TRANSCRIPT"):
+            raise Failure('Run this as a Meeting Recorder action: '
+                          'omarchy-meeting-recorder action "<name>" <meeting folder>')
+        self.dir = Path(os.environ.get("MEETING_DIR") or os.getcwd())
+        self.transcript_file = Path(os.environ["MEETING_TRANSCRIPT"])
+        self.transcript = self.transcript_file.read_text()
+        self.title = os.environ.get("MEETING_TITLE") or self.dir.name
+        self.date = os.environ.get("MEETING_DATE", "")  # 2026-09-25 14:30
+        self.minutes = round(int(os.environ.get("MEETING_DURATION") or 0) / 60)
+        self.speakers = [s for s in os.environ.get("MEETING_SPEAKERS", "").splitlines() if s.strip()]
+        self.id = self.dir.name
+
+    @property
+    def people(self):
+        me = os.environ.get("MEETING_ANALYZE_ME")
+        if me is None:
+            me = subprocess.run(["git", "config", "--global", "user.name"],
+                                capture_output=True, text=True).stdout.strip()
+        mine = {me, me.split(" ")[0]} if me else set()
+        return [s for s in self.speakers if not UNNAMED.match(s) and s not in mine]
+
+    def part(self, heading):
+        """The text under a `## heading` of transcript.md, up to the next one."""
+        m = re.search(rf"^## {heading}\s*\n(.*?)(?=^## |\Z)", self.transcript, re.S | re.M)
+        return m.group(1).strip() if m else ""
+
+
+def vault_context(vault):
+    parts = []
+    for name, intro in [("context.md", "About me"), ("people.md", "People I meet with")]:
+        f = vault / CONTEXT_FOLDER / name
+        if f.is_file() and f.read_text().strip():
+            parts.append(f"## {intro}\n\n{f.read_text().strip()}")
+    return "\n\n".join(parts)
+
+
+def ask(prompt, meeting):
+    with open(meeting.transcript_file, "rb") as stdin:
+        r = subprocess.run(["omarchy-meeting-recorder", "ask", prompt], stdin=stdin,
+                           capture_output=True, text=True)
+    if r.returncode != 0:
+        why = (r.stderr.strip() or r.stdout.strip() or f"Claude failed ({r.returncode})")
+        raise Failure(why.splitlines()[-1])
+    if not r.stdout.strip():
+        raise Failure("Claude gave an empty answer")
+    return r.stdout.strip()
+
+
+def build_prompt(instructions, meeting, vault):
+    speakers = ", ".join(meeting.speakers) or "unknown"
+    context = vault_context(vault)
+    return "\n\n".join(p for p in [
+        instructions.strip(),
+        context and f"# Background\n\n{context}",
+        f'# The meeting\n\n"{meeting.title}", {meeting.date}, {meeting.minutes} minutes.\n'
+        f"Speakers: {speakers}.",
+        "The transcript follows on stdin. Answer in Markdown only, with no preamble and no "
+        "title. Use ### for any headings: the answer goes under a ## heading of its own.",
+    ] if p)
+
+
+# --- the note ----------------------------------------------------------------
+
+def q(s):
+    return json.dumps(s, ensure_ascii=False)
+
+
+def find_note(folder, meeting):
+    if not folder.is_dir():
+        return None
+    needle = f"recording: {q(meeting.id)}"
+    for f in sorted(folder.glob("*.md")):
+        head = f.read_text().split("\n---", 1)[0]
+        if needle in head.splitlines():
+            return f
+    return None
+
+
+def new_note(meeting):
+    lines = ["---", "source: omarchy-meeting-recorder", "type: meeting",
+             f"title: {q(meeting.title)}", f"date: {meeting.date[:10]}"]
+    if meeting.date[11:]:
+        lines.append(f"time: {q(meeting.date[11:])}")
+    lines += [f"duration: {meeting.minutes} min", "people:",
+              f"recording: {q(meeting.id)}", "tags:", "  - meeting", "---", "",
+              f"# {meeting.title}", ""]
+    return "\n".join(lines) + "\n"
+
+
+def set_people(text, people):
+    """Rewrites the people list in the properties, leaving the rest alone."""
+    front, sep, body = text.partition("\n---\n")
+    if not sep:
+        return text
+    lines = front.split("\n")
+    out, i = [], 0
+    while i < len(lines):
+        if lines[i].startswith("people:"):
+            i += 1
+            while i < len(lines) and lines[i].startswith("  - "):
+                i += 1
+            out.append("people:" if people else "people: []")
+            out += [f"  - {q(f'[[{p}]]')}" for p in people]
+            continue
+        out.append(lines[i])
+        i += 1
+    return "\n".join(out) + sep + body
+
+
+def marker(kind):
+    return f"<!-- claude:{kind} -->", f"<!-- /claude:{kind} -->"
+
+
+def rank(kind):
+    base = "custom" if kind.startswith("custom-") else kind
+    return ORDER.index(base) if base in ORDER else ORDER.index("chapters") - 0.5
+
+
+def put_section(text, kind, heading, body):
+    start, end = marker(kind)
+    block = f"{start}\n## {heading}\n\n{body.strip()}\n{end}"
+    pattern = re.compile(re.escape(start) + r".*?" + re.escape(end), re.S)
+    if pattern.search(text):
+        return pattern.sub(lambda _: block, text, count=1)
+    # Before the first section that comes after this one, else at the end.
+    later = [(m.start(), m.group(1)) for m in re.finditer(r"<!-- claude:([\w-]+) -->", text)
+             if rank(m.group(1)) > rank(kind)]
+    if later:
+        at = min(later)[0]
+        return text[:at] + block + "\n\n" + text[at:]
+    return text.rstrip("\n") + "\n\n" + block + "\n"
+
+
+def write_atomically(path, text):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".meeting-analyze-")
+    with os.fdopen(fd, "w") as f:
+        f.write(text)
+    os.replace(tmp, path)
+
+
+def file_in_vault(vault, meeting, sections):
+    """sections: [(kind, heading, body)]. Returns the note's path."""
+    folder = vault / NOTES_FOLDER
+    note = find_note(folder, meeting)
+    if note is None:
+        name = re.sub(r'[\\/:*?"<>|#^\[\]]', "-", f"{meeting.date[:10]} {meeting.title}".strip())
+        note = folder / f"{name}.md"
+        text = new_note(meeting)
+    else:
+        text = note.read_text()
+    for kind, heading, body in sections:
+        text = put_section(text, kind, heading, body)
+    chapters = meeting.part("Chapters")
+    if chapters:
+        text = put_section(text, "chapters", "Chapters", chapters)
+    text = put_section(text, "transcript", "Transcript", meeting.part("Transcript") or meeting.transcript)
+    text = set_people(text, meeting.people)
+    write_atomically(note, text)
+    return note
+
+
+def obsidian_link(vault, note):
+    file = note.relative_to(vault).with_suffix("").as_posix()
+    return "obsidian://open?" + urllib.parse.urlencode({"vault": vault.name, "file": file},
+                                                       quote_via=urllib.parse.quote)
+
+
+def copy(text):
+    try:
+        subprocess.run(["wl-copy"], input=text, text=True, timeout=5,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+# --- analyses ----------------------------------------------------------------
+
+def known_kinds():
+    return sorted(p.stem for p in prompts_dir().glob("*.md"))
+
+
+def analyse(kind):
+    file = prompts_dir() / f"{kind}.md"
+    if not kind or not file.is_file():
+        raise Failure(f"Unknown analysis {kind!r}; known: {' '.join(known_kinds()) or 'none'}")
+    meeting = Meeting()
+    vault = find_vault()
+    instructions = file.read_text()
+    heading = re.match(r"#\s*(.+)", instructions)
+    heading = heading.group(1).strip() if heading else kind
+    answer = ask(build_prompt(instructions, meeting, vault), meeting)
+    note = file_in_vault(vault, meeting, [(kind, heading, answer)])
+    copy(answer + "\n")
+    print(f"{heading} copied and saved {obsidian_link(vault, note)}")
+
+
+def main(args):
+    try:
+        if args[:1] == ["set-vault"]:
+            set_vault()
+        else:
+            analyse(args[0] if args else "")
+    except Failure as e:
+        print(e, file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
