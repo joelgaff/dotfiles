@@ -1,0 +1,73 @@
+#!/usr/bin/env bash
+# Runs one of the prompts in ~/.config/omarchy-meeting-recorder/prompts over a
+# meeting's transcript through the default agent (Claude), Plaud-style: meeting
+# notes, action items, takeaways. The answer goes to
+# <meeting>/analysis/<kind>.md, to the clipboard, and opens in Typora.
+#
+# A Meeting Recorder action, in ~/.config/omarchy-meeting-recorder/config.toml:
+#
+#   [[action]]
+#   name = "Action items (Claude)"
+#   command = "~/.local/bin/meeting-analyze action-items"
+#
+# <kind> is a prompt file's name without .md: add a file there and an action
+# for it, and you have a new analysis. The transcript goes to Claude's servers.
+#
+#   MEETING_ANALYZE_OPEN=0      don't open the result
+#   MEETING_ANALYZE_VIEWER=cmd  open it with cmd instead of Typora
+#   MEETING_ANALYZE_PROMPTS=dir read prompts from dir
+#
+# Test: ~/dotfiles/setup/tests/meeting-analyze.test.sh
+set -euo pipefail
+
+kind="${1:-}"
+: "${MEETING_TRANSCRIPT:?run this as a Meeting Recorder action: omarchy-meeting-recorder action \"<name>\" <meeting folder>}"
+prompts="${MEETING_ANALYZE_PROMPTS:-${XDG_CONFIG_HOME:-$HOME/.config}/omarchy-meeting-recorder/prompts}"
+
+if [ -z "$kind" ] || [ ! -f "$prompts/$kind.md" ]; then
+  known=$(cd "$prompts" 2>/dev/null && ls -1 *.md 2>/dev/null | sed 's/\.md$//' | paste -sd ' ' -)
+  echo "Unknown analysis '${kind}'; prompts in $prompts: ${known:-none}" >&2
+  exit 1
+fi
+
+speakers=$(printf '%s' "${MEETING_SPEAKERS:-}" | paste -sd ',' - | sed 's/,/, /g')
+minutes=$(( (${MEETING_DURATION:-0} + 30) / 60 ))
+prompt="$(cat "$prompts/$kind.md")
+
+The meeting: \"${MEETING_TITLE:-}\", ${MEETING_DATE:-}, ${minutes} minutes.
+Speakers: ${speakers:-unknown}. \"You\" or \"Joel\" is Joel, who recorded it.
+The transcript follows on stdin. Answer in Markdown only, no preamble."
+
+if ! answer=$(omarchy-meeting-recorder ask "$prompt" < "$MEETING_TRANSCRIPT"); then
+  exit 1 # its reason is already on stderr, as the last line
+fi
+if [ -z "${answer//[[:space:]]/}" ]; then
+  echo "Claude gave an empty answer" >&2
+  exit 1
+fi
+
+# The heading of the prompt file names the analysis, else the kind does.
+label=$(sed -n '1s/^# *//p' "$prompts/$kind.md")
+label="${label:-$kind}"
+
+dir="${MEETING_DIR:-$PWD}/analysis"
+mkdir -p "$dir"
+out="$dir/$kind.md"
+tmp=$(mktemp "$dir/.$kind.XXXXXX")
+{
+  printf '# %s: %s\n\n' "${MEETING_TITLE:-Meeting}" "$label"
+  printf '_%s · %s min · %s_\n\n' "${MEETING_DATE:-}" "$minutes" "${speakers:-}"
+  printf '%s\n' "$answer"
+} > "$tmp"
+mv "$tmp" "$out"
+
+if command -v wl-copy >/dev/null; then
+  printf '%s\n' "$answer" | wl-copy 2>/dev/null || true
+fi
+
+if [ "${MEETING_ANALYZE_OPEN:-1}" != 0 ]; then
+  viewer="${MEETING_ANALYZE_VIEWER:-$(command -v typora || echo xdg-open)}"
+  setsid -f $viewer "$out" >/dev/null 2>&1 < /dev/null || true
+fi
+
+echo "$label copied, saved to analysis/$kind.md"

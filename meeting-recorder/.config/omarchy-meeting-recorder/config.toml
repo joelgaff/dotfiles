@@ -1,0 +1,19 @@
+# Meeting Recorder: ~/.config/omarchy-meeting-recorder/config.toml
+# Kept in ~/dotfiles/meeting-recorder (stow). The app only reads this file.
+# Actions: https://github.com/jankeesvw/omarchy-meeting-recorder/blob/main/docs/actions.md
+#
+# The Claude actions run ~/.local/bin/meeting-analyze <kind>, which sends the
+# transcript to Claude with prompts/<kind>.md and saves the answer to
+# <meeting>/analysis/<kind>.md. A new prompt file + an entry here = a new action.
+
+[[action]]
+name = "Meeting notes (Claude)"
+command = "~/.local/bin/meeting-analyze notes"
+
+[[action]]
+name = "Action items (Claude)"
+command = "~/.local/bin/meeting-analyze action-items"
+
+[[action]]
+name = "Key takeaways (Claude)"
+command = "~/.local/bin/meeting-analyze takeaways"
