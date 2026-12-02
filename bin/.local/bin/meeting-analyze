@@ -18,7 +18,12 @@ preview (shows a section of the note in the recorder, beside the
 transcript), recordings (pick any past recording and open it in the recorder), type (meeting, family conversation or personal voice note: picks
 prompts/<kind>.<type>.md when there is one), import [--type T] [files]
 (makes meetings of audio files, in the background when picked in a dialog),
-set-vault.
+set-vault, handoff [--all] (copies the meeting folder, or every meeting, to
+the archive and checks the copy; no Claude).
+
+The archive is the one home of every recording: `host:folder` (over ssh) or
+a folder, in ~/.config/meeting-analyze/archive (per machine, outside
+dotfiles). Nothing in the archive is ever removed by a copy.
 
 meeting-analyze <kind> runs prompts/<kind>.md over the transcript through the
 default agent (`omarchy-meeting-recorder ask`, i.e. Claude: the transcript
@@ -53,6 +58,7 @@ import os
 import shutil
 import time
 import re
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -1065,6 +1071,102 @@ def recordings():
         raise Failure("Cancelled")
     reopen(by_choice[choice])
     print(f"Opened {choice.split(chr(9))[0]}")
+# --- the archive: the one home of every recording -----------------------------
+
+STAMPED = re.compile(r"^\d{12} ")
+
+
+def archive():
+    """(host or None, folder): from ~/.config/meeting-analyze/archive, one line,
+    `host:folder` over ssh or a local folder."""
+    f = config_home() / "meeting-analyze/archive"
+    try:
+        where = f.read_text().strip()
+    except OSError:
+        where = ""
+    if not where:
+        raise Failure(f"No archive set: write host:folder (or a folder) in {f}")
+    if where.startswith(("/", "~")) or ":" not in where:
+        return None, os.path.expanduser(where)
+    host, folder = where.split(":", 1)
+    return host, folder
+
+
+def at_archive(host, *command):
+    """Runs a command where the archive is; its output, or a Failure."""
+    argv = ["ssh", host, shlex.join(command)] if host else list(command)
+    r = subprocess.run(argv, capture_output=True, text=True)
+    if r.returncode != 0:
+        raise Failure((r.stderr.strip() or f"{command[0]} failed").splitlines()[-1])
+    return r.stdout
+
+
+def rsync(folder, *options):
+    """rsync of a meeting folder into the archive; what it printed."""
+    host, root = archive()
+    target = f"{root}/{folder.name}/"
+    r = subprocess.run(["rsync", "-a", *options, f"{folder}/", f"{host}:{target}" if host else target],
+                       capture_output=True, text=True)
+    if r.returncode != 0:
+        lines = [l for l in r.stderr.strip().splitlines() if not l.startswith("rsync error")]
+        raise Failure(lines[-1] if lines else f"rsync failed ({r.returncode})")
+    return r.stdout
+
+
+def in_archive(folder):
+    """Every file of the meeting is in the archive, byte for byte."""
+    changes = rsync(folder, "--checksum", "--dry-run", "--itemize-changes")
+    return not [l for l in changes.splitlines() if l and not l.startswith(".")]
+
+
+def follow_rename(folder):
+    """A retitled meeting has a new folder name: the archive's folder follows."""
+    if not STAMPED.match(folder.name):
+        return
+    host, root = archive()
+    names = at_archive(host, "ls", "-1", "--", root).splitlines()
+    if folder.name in names:
+        return
+    for name in names:
+        if name[:13] == folder.name[:13] and not (folder.parent / name).exists():
+            at_archive(host, "mv", "-nT", "--", f"{root}/{name}", f"{root}/{folder.name}")
+            return
+
+
+def size(folder):
+    n = sum(f.stat().st_size for f in folder.rglob("*") if f.is_file())
+    for unit in ("KB", "MB"):
+        n /= 1024
+        if n < 1000:
+            return f"{round(n)} {unit}"
+    return f"{n / 1024:.1f} GB"
+
+
+def hand_off(folder):
+    host, root = archive()
+    at_archive(host, "mkdir", "-p", "--", root)
+    follow_rename(folder)
+    rsync(folder, "--partial")
+    if not in_archive(folder):
+        raise Failure("The copy in the archive differs from this one")
+
+
+def handoff(args):
+    if args == ["--all"]:
+        done, failed = 0, []
+        for manifest in sorted(meetings_dir().glob("*/*.meeting-recorder")):
+            try:
+                hand_off(manifest.parent)
+                done += 1
+            except Failure as e:
+                failed.append(f"{manifest.parent.name}: {e}")
+        if failed:
+            raise Failure("\n".join(failed))
+        print(f"Copied {done} meeting{'' if done == 1 else 's'} to the archive, verified")
+    else:
+        folder = Path(os.environ.get("MEETING_DIR") or os.getcwd())
+        hand_off(folder)
+        print(f"Copied to the archive, verified ({size(folder)})")
 
 
 def main(args):
@@ -1073,6 +1175,8 @@ def main(args):
     try:
         if args[:1] == ["import"]:
             import_files(args[1:])
+        elif args[:1] == ["handoff"]:
+            handoff(args[1:])
         elif args and args[0] in commands:
             commands[args[0]]()
         else:

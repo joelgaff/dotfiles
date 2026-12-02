@@ -788,6 +788,145 @@ class PastRecordings(Base):
         r = self.run_script("recordings")
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("No recordings", self.last_line(r.stderr))
+# ssh runs the command here, with $HOME as the remote home.
+FAKE_SSH = """#!/bin/bash
+echo "$1" >> "$FAKE_LOG/ssh-hosts"
+if [ -n "${FAKE_SSH_DOWN:-}" ]; then echo "ssh: connect to host $1: No route to host" >&2; exit 255; fi
+shift
+cd "$HOME" && exec sh -c "$*"
+"""
+# An rsync that copies nothing, but still compares honestly.
+FAKE_LAZY_RSYNC = """#!/bin/bash
+case " $* " in *" --dry-run "*) exec /usr/bin/rsync "$@" ;; esac
+exit 0
+"""
+
+
+class HandsOff(Base):
+    def setUp(self):
+        super().setUp()
+        self.archive = self.tmp / "archive/meetings"
+        self.archive.mkdir(parents=True)
+        self.use_archive(self.archive)
+        (self.meeting / ".tracks").mkdir()
+        (self.meeting / ".tracks/mic.ogg").write_text("mic")
+        (self.meeting / "audio.ogg").write_text("audio" * 300)
+
+    def use_archive(self, where):
+        f = self.config / "meeting-analyze/archive"
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text(f"{where}\n")
+
+    def fake(self, name, body):
+        (self.bin / name).write_text(body)
+        (self.bin / name).chmod(0o755)
+
+    def copied(self):
+        return self.archive / self.meeting.name
+
+    def test_the_meeting_folder_is_copied_to_the_archive(self):
+        r = self.run_script("handoff")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual((self.copied() / "transcript.md").read_text(), TRANSCRIPT)
+        self.assertEqual((self.copied() / ".tracks/mic.ogg").read_text(), "mic")
+        self.assertTrue((self.copied() / "Weekly sync.meeting-recorder").exists())
+        self.assertEqual(self.last_line(r.stdout), "Copied to the archive, verified (2 KB)")
+        self.assertTrue((self.meeting / "audio.ogg").exists())  # a copy, not a move
+
+    def test_without_an_archive_it_says_how_to_set_one(self):
+        (self.config / "meeting-analyze/archive").unlink()
+        r = self.run_script("handoff")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("meeting-analyze/archive", self.last_line(r.stderr))
+
+    def test_a_later_change_is_copied_and_nothing_in_the_archive_is_removed(self):
+        self.run_script("handoff")
+        (self.copied() / "only-in-archive.txt").write_text("keep")
+        (self.archive / "202601010900 Other").mkdir()
+        (self.meeting / "transcript.md").write_text(TRANSCRIPT.replace("Maya Lee", "Maya L."))
+        (self.meeting / "audio.ogg").unlink()
+        r = self.run_script("handoff")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("Maya L.", (self.copied() / "transcript.md").read_text())
+        self.assertTrue((self.copied() / "only-in-archive.txt").exists())
+        self.assertTrue((self.copied() / "audio.ogg").exists())
+        self.assertTrue((self.archive / "202601010900 Other").is_dir())
+
+    def test_a_copy_that_does_not_match_fails(self):
+        self.fake("rsync", FAKE_LAZY_RSYNC)
+        r = self.run_script("handoff")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("differs from this one", self.last_line(r.stderr))
+        self.assertNotIn("verified", r.stdout)
+
+    def test_a_retitled_meeting_does_not_become_a_second_folder(self):
+        old = self.archive / "202612020959 Meeting 09-59"
+        old.mkdir()
+        (old / "webcam.mp4").write_text("video")
+        r = self.run_script("handoff")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual([d.name for d in self.archive.iterdir()], [self.meeting.name])
+        self.assertEqual((self.copied() / "webcam.mp4").read_text(), "video")
+
+    def test_an_old_title_beside_the_new_one_is_not_moved_into_it(self):
+        self.run_script("handoff")
+        (self.archive / "202612020959 Meeting 09-59").mkdir()
+        r = self.run_script("handoff")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertFalse((self.copied() / "202612020959 Meeting 09-59").exists())
+
+    def test_another_meeting_of_the_same_minute_is_left_alone(self):
+        twin = self.meeting.parent / "202612020959 Other call"
+        twin.mkdir()
+        (self.archive / twin.name).mkdir()
+        r = self.run_script("handoff")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(sorted(d.name for d in self.archive.iterdir()),
+                         ["202612020959 Other call", self.meeting.name])
+
+    def test_over_ssh(self):
+        self.fake("ssh", FAKE_SSH)
+        self.archive = self.home / "Audio/meetings"
+        self.use_archive("homeserver:Audio/meetings")
+        old = self.archive / "202612020959 Meeting 09-59"
+        old.mkdir(parents=True)
+        r = self.run_script("handoff")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual((self.copied() / "transcript.md").read_text(), TRANSCRIPT)
+        self.assertFalse(old.exists())
+        self.assertEqual(set((self.log / "ssh-hosts").read_text().split()), {"homeserver"})
+
+    def test_an_unreachable_archive_fails_with_the_reason(self):
+        self.fake("ssh", FAKE_SSH)
+        self.use_archive("homeserver:Audio/meetings")
+        r = self.run_script("handoff", FAKE_SSH_DOWN="1")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("No route to host", r.stderr)
+
+    def test_all_copies_every_finished_meeting(self):
+        mine = self.home / "Documents/Meetings"
+        for name in ("202612010900 One", "202612011000 Two"):
+            (mine / name).mkdir(parents=True)
+            (mine / name / "transcript.md").write_text(name)
+            (mine / name / f"{name[13:]}.meeting-recorder").write_text("{}")
+        (mine / "202612021100 Still recording").mkdir()
+        r = self.run_script("handoff", "--all", MEETING_DIR=None, MEETING_TRANSCRIPT=None)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(sorted(d.name for d in self.archive.iterdir()),
+                         ["202612010900 One", "202612011000 Two"])
+        self.assertEqual(self.last_line(r.stdout), "Copied 2 meetings to the archive, verified")
+
+    def test_all_goes_on_after_a_meeting_that_fails(self):
+        mine = self.home / "Documents/Meetings"
+        for name in ("202612010900 One", "202612011000 Two"):
+            (mine / name).mkdir(parents=True)
+            (mine / name / "x.meeting-recorder").write_text("{}")
+        (mine / "202612010900 One/secret").write_text("x")
+        (mine / "202612010900 One/secret").chmod(0)
+        r = self.run_script("handoff", "--all", MEETING_DIR=None, MEETING_TRANSCRIPT=None)
+        self.assertEqual(r.returncode, 1)
+        self.assertTrue((self.archive / "202612011000 Two/x.meeting-recorder").exists())
+        self.assertIn("202612010900 One", r.stderr)
 
 
 if __name__ == "__main__":
