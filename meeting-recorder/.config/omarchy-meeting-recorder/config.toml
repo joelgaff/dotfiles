@@ -5,7 +5,9 @@
 # The Claude actions run ~/.local/bin/meeting-analyze <kind>, which sends the
 # transcript to Claude with prompts/<kind>.md and files the answer in the
 # meeting's note in your Obsidian vault (voice/Omarchy Meeting Recorder/).
-# A new prompt file + an entry here = a new action.
+# A new prompt file + an entry here = a new action. Meeting notes add a
+# "Since last time" section when there is an earlier note with the same people.
+# ask, speakers and since-last-time are special prompts, not menu analyses.
 # Each machine picks its vault once with "Set Obsidian vault for this machine".
 
 [[action]]
@@ -19,6 +21,18 @@ command = "~/.local/bin/meeting-analyze action-items"
 [[action]]
 name = "Key takeaways (Claude)"
 command = "~/.local/bin/meeting-analyze takeaways"
+
+[[action]]
+name = "Follow-up email (Claude)"
+command = "~/.local/bin/meeting-analyze follow-up-email"
+
+[[action]]
+name = "Ask Claude about this meeting…"
+command = "~/.local/bin/meeting-analyze ask"
+
+[[action]]
+name = "Name speakers (Claude)"
+command = "~/.local/bin/meeting-analyze speakers"
 
 [[action]]
 name = "Set Obsidian vault for this machine"

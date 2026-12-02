@@ -12,6 +12,10 @@ Actions for Omarchy Meeting Recorder, in
     name = "Set Obsidian vault for this machine"
     command = "~/.local/bin/meeting-analyze set-vault"
 
+Commands: <kind> (any prompts/<kind>.md), ask (a question of your own, typed
+in a dialog), speakers (names the unnamed speakers, after you confirm them),
+set-vault.
+
 meeting-analyze <kind> runs prompts/<kind>.md over the transcript through the
 default agent (`omarchy-meeting-recorder ask`, i.e. Claude: the transcript
 leaves the machine) and writes the answer into one note per meeting at
@@ -24,6 +28,11 @@ its `recording:` property, so it can be renamed.
 The vault: $OBSIDIAN_VAULT, else the path in ~/.config/meeting-analyze/vault
 (per machine, outside dotfiles), else the only vault Obsidian knows (saved).
 `meeting-analyze set-vault` picks one.
+
+Quotes in an answer are checked against the transcript: an invented one is
+dropped (or is put in italics inside a sentence), and every [mm:ss]
+is moved to the line that was said then. Meeting notes add "Since last time"
+when an earlier note has the same people, and link the two notes.
 
 From the vault, Z/meeting-recorder/context.md (about you) and people.md (who
 you meet with) go into every prompt when they exist.
@@ -48,12 +57,19 @@ CONTEXT_FOLDER = "Z/meeting-recorder"
 SET_VAULT = "Set Obsidian vault for this machine"
 # Where each section goes in the note; anything unknown goes before chapters.
 ORDER = ["since-last-time", "notes", "action-items", "takeaways", "custom",
-         "follow-up-email", "chapters", "transcript"]
+         "follow-up-email", "next-meeting", "chapters", "transcript"]
+# Prompts that are not analyses of their own.
+SPECIAL = {"ask", "speakers", "since-last-time"}
+HISTORY_SIZE = 10
 UNNAMED = re.compile(r"^(You|Remote|Room|Speaker|Unknown)( \d+)?$")
 
 
 class Failure(Exception):
     """Shown to the user as the last line of stderr."""
+
+
+def state_home():
+    return Path(os.environ.get("XDG_STATE_HOME") or home() / ".local/state")
 
 
 def home():
@@ -149,12 +165,14 @@ class Meeting:
 
     @property
     def people(self):
-        me = os.environ.get("MEETING_ANALYZE_ME")
-        if me is None:
-            me = subprocess.run(["git", "config", "--global", "user.name"],
-                                capture_output=True, text=True).stdout.strip()
+        me = my_name()
         mine = {me, me.split(" ")[0]} if me else set()
-        return [s for s in self.speakers if not UNNAMED.match(s) and s not in mine]
+        return [s for s in dict.fromkeys(self.speakers) if not UNNAMED.match(s) and s not in mine]
+
+    def manifest_file(self):
+        if os.environ.get("MEETING_MANIFEST"):
+            return Path(os.environ["MEETING_MANIFEST"])
+        return next(iter(sorted(self.dir.glob("*.meeting-recorder"))), None)
 
     def part(self, heading):
         """The text under a `## heading` of transcript.md, up to the next one."""
@@ -162,7 +180,20 @@ class Meeting:
         return m.group(1).strip() if m else ""
 
 
+def my_name():
+    me = os.environ.get("MEETING_ANALYZE_ME")
+    if me is None:
+        try:
+            me = subprocess.run(["git", "config", "--global", "user.name"],
+                                capture_output=True, text=True).stdout.strip()
+        except OSError:
+            me = ""
+    return me
+
+
 def vault_context(vault):
+    if vault is None:
+        return ""
     parts = []
     for name, intro in [("context.md", "About me"), ("people.md", "People I meet with")]:
         f = vault / CONTEXT_FOLDER / name
@@ -282,6 +313,7 @@ def file_in_vault(vault, meeting, sections):
     note = find_note(folder, meeting)
     if note is None:
         name = re.sub(r'[\\/:*?"<>|#^\[\]]', "-", f"{meeting.date[:10]} {meeting.title}".strip())
+        name = name[:80].rstrip(" .-")  # the app shows 200 characters, link included
         note = folder / f"{name}.md"
         text = new_note(meeting)
     else:
@@ -311,31 +343,326 @@ def copy(text):
         pass
 
 
-# --- analyses ----------------------------------------------------------------
+# --- checking quotes and timestamps -------------------------------------------
+
+TURN = re.compile(r"^\*\*\[((?:\d+:)?\d+:\d\d)\] (.+?):\*\* ?(.*)$", re.M)
+STAMP = re.compile(r"\[((?:\d+:)?\d{1,2}:\d\d)\]")
+QUOTE = re.compile(r'["“]([^"“”\n]+)["”]')
+
+
+def seconds(stamp):
+    total = 0
+    for part in stamp.split(":"):
+        total = total * 60 + int(part)
+    return total
+
+
+def clock(s):
+    return f"{s // 3600}:{s // 60 % 60:02}:{s % 60:02}" if s >= 3600 else f"{s // 60:02}:{s % 60:02}"
+
+
+def norm(text):
+    text = text.lower().replace("’", "'").replace("‘", "'")
+    return " ".join(re.sub(r"[^\w' ]+", " ", text).split())
+
+
+def check_quotes(answer, transcript):
+    """Drops invented quotes and moves timestamps to real lines.
+    Returns the answer and how many quotes were dropped or unquoted."""
+    turns = [(seconds(m.group(1)), norm(m.group(3))) for m in TURN.finditer(transcript)]
+    if not turns:
+        return answer, 0
+    starts = [t for t, _ in turns]
+    everything = " ".join(t for _, t in turns)
+
+    def turn_of(quote):
+        q = norm(quote)
+        for t, said in turns:
+            if q in said:
+                return t
+        return -1 if q in everything else None
+
+    def snap(s):
+        if s > starts[-1] + 60:
+            return None
+        return max([t for t in starts if t <= s] or [starts[0]])
+
+    fixed, bad = [], 0
+    for line in answer.split("\n"):
+        heard = None
+        drop = False
+        for m in list(QUOTE.finditer(line)):
+            quote = m.group(1)
+            if len(quote.split()) < 3:
+                continue  # a word or two in quotes is emphasis, not a quote
+            t = turn_of(quote)
+            if t is None:
+                bad += 1
+                lead = re.sub(r"^\s*(?:[-*+>]|\d+\.)\s*(?:\*\*)?", "", line)
+                if lead.startswith(('"', "“")):
+                    drop = True
+                    break
+                line = line.replace(m.group(0), f"*{quote.strip()}*", 1)
+            elif t >= 0 and heard is None:
+                heard = t
+        if drop:
+            continue
+        stamps = STAMP.findall(line)
+        if heard is not None and len(stamps) == 1:
+            line = line.replace(f"[{stamps[0]}]", f"[{clock(heard)}]")
+        else:
+            removed = []
+
+            def fix(m):
+                s = snap(seconds(m.group(1)))
+                if s is None:
+                    removed.append(m.group(0))
+                    return ""
+                return f"[{clock(s)}]"
+            line = STAMP.sub(fix, line)
+            if removed:  # no space left before the punctuation that followed it
+                line = re.sub(r" +([.,;:)])", r"\1", line).rstrip()
+        fixed.append(line)
+    return "\n".join(fixed), bad
+
+
+# --- running an analysis -------------------------------------------------------
 
 def known_kinds():
-    return sorted(p.stem for p in prompts_dir().glob("*.md"))
+    return sorted(p.stem for p in prompts_dir().glob("*.md") if p.stem not in SPECIAL)
 
 
-def analyse(kind):
+def prompt_file(kind):
     file = prompts_dir() / f"{kind}.md"
     if not kind or not file.is_file():
         raise Failure(f"Unknown analysis {kind!r}; known: {' '.join(known_kinds()) or 'none'}")
+    return file
+
+
+def heading_of(instructions, fallback):
+    m = re.match(r"#\s*(.+)", instructions)
+    return m.group(1).strip() if m else fallback
+
+
+def finish(vault, note, answer, what, bad):
+    copy(answer + "\n")
+    extra = f" · {bad} unverified quote{'s' if bad != 1 else ''} removed" if bad else ""
+    # The link first: the app keeps the first 200 characters of the line.
+    print(f"{obsidian_link(vault, note)} {what} copied and saved{extra}")
+
+
+def analyse(kind):
+    file = prompt_file(kind)
     meeting = Meeting()
     vault = find_vault()
     instructions = file.read_text()
-    heading = re.match(r"#\s*(.+)", instructions)
-    heading = heading.group(1).strip() if heading else kind
-    answer = ask(build_prompt(instructions, meeting, vault), meeting)
-    note = file_in_vault(vault, meeting, [(kind, heading, answer)])
-    copy(answer + "\n")
-    print(f"{heading} copied and saved {obsidian_link(vault, note)}")
+    heading = heading_of(instructions, kind)
+    answer, bad = check_quotes(ask(build_prompt(instructions, meeting, vault), meeting),
+                               meeting.transcript)
+    sections = [(kind, heading, answer)]
+    previous = None
+    if kind == "notes":
+        previous = previous_note(vault, meeting)
+        if previous is not None:
+            since = since_last_time(vault, meeting, previous)
+            if since:
+                sections.insert(0, ("since-last-time", "Since last time", since))
+    note = file_in_vault(vault, meeting, sections)
+    if previous is not None:
+        link_back(previous, note)
+    finish(vault, note, answer, heading, bad)
+
+
+# --- since last time -------------------------------------------------------------
+
+def properties(text):
+    """The simple properties of a note, and its people as plain names."""
+    front = text.split("\n---", 1)[0] if text.startswith("---") else ""
+    props, people, in_people = {}, [], False
+    for line in front.splitlines()[1:]:
+        if in_people and line.startswith("  - "):
+            people.append(line[4:].strip().strip('"').strip("[]"))
+            continue
+        in_people = line.startswith("people:")
+        key, sep, value = line.partition(":")
+        if sep and not line.startswith(" "):
+            value = value.strip()
+            try:
+                props[key] = json.loads(value) if value.startswith('"') else value
+            except ValueError:
+                props[key] = value
+    props["people"] = people
+    return props
+
+
+def previous_note(vault, meeting):
+    people = set(meeting.people)
+    folder = vault / NOTES_FOLDER
+    if not people or not folder.is_dir():
+        return None
+    best = None
+    for f in folder.glob("*.md"):
+        p = properties(f.read_text())
+        rec = str(p.get("recording", ""))
+        if not rec or rec >= meeting.id or not people & set(p["people"]):
+            continue
+        if best is None or rec > best[0]:
+            best = (rec, f)
+    return best[1] if best else None
+
+
+def claude_sections(text, skip=("chapters", "transcript", "since-last-time", "next-meeting")):
+    out = []
+    for m in re.finditer(r"<!-- claude:([\w-]+) -->\n(.*?)\n<!-- /claude:\1 -->", text, re.S):
+        if m.group(1) not in skip:
+            out.append(m.group(2).strip())
+    return "\n\n".join(out)
+
+
+def since_last_time(vault, meeting, previous):
+    before = claude_sections(previous.read_text())
+    if not before:
+        return None
+    instructions = prompt_file("since-last-time").read_text()
+    instructions += f"\n\n# My notes from last time ({previous.stem})\n\n{before}"
+    try:
+        answer, _ = check_quotes(ask(build_prompt(instructions, meeting, vault), meeting),
+                                 meeting.transcript)
+    except Failure as e:
+        print(f"Since last time skipped: {e}", file=sys.stderr)
+        return None
+    return f"Last time: [[{previous.stem}]]\n\n{answer}"
+
+
+def link_back(previous, note):
+    text = put_section(previous.read_text(), "next-meeting", "Next meeting", f"[[{note.stem}]]")
+    write_atomically(previous, text)
+
+
+# --- ask anything ------------------------------------------------------------------
+
+def history_file():
+    return state_home() / "meeting-analyze/history"
+
+
+def load_history():
+    try:
+        return [q for q in json.loads(history_file().read_text()) if isinstance(q, str)]
+    except (OSError, ValueError):
+        return []
+
+
+def ask_anything():
+    meeting = Meeting()
+    vault = find_vault()
+    history = load_history()
+    picked = subprocess.run(
+        ["zenity", "--entry", "--title", "Ask Claude about this meeting", "--width", "700",
+         "--text", f"{meeting.title}\nWhat do you want to know, or have done with it?",
+         "", *history],
+        capture_output=True, text=True)
+    question = " ".join(picked.stdout.split())
+    if picked.returncode != 0 or not question:
+        raise Failure("Cancelled")
+    f = history_file()
+    f.parent.mkdir(parents=True, exist_ok=True)
+    f.write_text(json.dumps([question] + [q for q in history if q != question][:HISTORY_SIZE - 1],
+                            indent=1))
+
+    instructions = prompt_file("ask").read_text() + f"\n\n# My request\n\n{question}"
+    answer, bad = check_quotes(ask(build_prompt(instructions, meeting, vault), meeting),
+                               meeting.transcript)
+    slug = re.sub(r"[^a-z0-9]+", "-", question.lower()).strip("-")[:48] or "question"
+    short = question if len(question) <= 90 else question[:89].rstrip() + "…"
+    note = file_in_vault(vault, meeting, [(f"custom-{slug}", f"Ask: {short}", answer)])
+    finish(vault, note, answer, "Answer", bad)
+
+
+# --- naming speakers ---------------------------------------------------------------
+
+def relabel_all(markdown, renames):
+    """`**[01:23] Old:**` becomes `**[01:23] New:**`, safe when names swap."""
+    def line(m):
+        time, name, rest = m.group(1), m.group(2), m.group(3)
+        return f"**[{time}] {renames.get(name, name)}:**{rest}"
+    return re.sub(r"^\*\*\[([\d:]+)\] (.+?):\*\*(.*)$", line, markdown, flags=re.M)
+
+
+def json_object(answer):
+    m = re.search(r"\{.*\}", answer, re.S)
+    try:
+        value = json.loads(m.group(0)) if m else {}
+    except ValueError:
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def name_speakers():
+    meeting = Meeting()
+    unnamed = [s for s in dict.fromkeys(meeting.speakers) if UNNAMED.match(s)]
+    if not unnamed:
+        print("Everyone has a name already")
+        return
+    try:
+        vault = find_vault()
+    except Failure:
+        vault = None  # renaming works without the vault, only the background is missing
+    me = my_name()
+    instructions = prompt_file("speakers").read_text()
+    instructions += f"\n\nUnnamed labels: {', '.join(unnamed)}."
+    if me:
+        instructions += f' The recording was made by me, {me}; "You" is usually me.'
+    proposed = {k: v.strip() for k, v in json_object(ask(build_prompt(instructions, meeting, vault),
+                                                          meeting)).items()
+                if k in unnamed and isinstance(v, str) and v.strip() and v.strip() != k}
+    if not proposed:
+        who = ", ".join(unnamed)
+        print(f"Claude couldn't tell who {who} {'is' if len(unnamed) == 1 else 'are'}")
+        return
+
+    with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False) as f:
+        f.write("\n".join(f"{k} = {proposed.get(k, '')}" for k in unnamed) + "\n")
+        shown = f.name
+    try:
+        picked = subprocess.run(
+            ["zenity", "--text-info", "--editable", "--title",
+             "Name speakers: fix or clear a name, then OK", f"--filename={shown}",
+             "--width", "500", "--height", "300"],
+            capture_output=True, text=True)
+    finally:
+        os.unlink(shown)
+    if picked.returncode != 0:
+        raise Failure("Cancelled")
+    renames = {}
+    for line in picked.stdout.splitlines():
+        label, sep, name = line.partition("=")
+        label, name = label.strip(), name.strip()
+        if sep and label in unnamed and name and name != label:
+            renames[label] = name
+    if not renames:
+        print("No names changed")
+        return
+
+    transcript = relabel_all(meeting.transcript, renames)
+    write_atomically(meeting.transcript_file, transcript)
+    manifest_file = meeting.manifest_file()
+    if manifest_file and manifest_file.is_file():
+        data = json.loads(manifest_file.read_text())
+        data["speakers"] = [renames.get(s, s) for s in data.get("speakers", [])]
+        write_atomically(manifest_file, json.dumps(data, indent=2, ensure_ascii=False) + "\n")
+
+    meeting.transcript = transcript
+    meeting.speakers = [renames.get(s, s) for s in meeting.speakers]
+    if vault is not None and find_note(vault / NOTES_FOLDER, meeting):
+        file_in_vault(vault, meeting, [])
+    print("Named " + ", ".join(f"{k} as {v}" for k, v in renames.items()))
 
 
 def main(args):
+    commands = {"set-vault": set_vault, "ask": ask_anything, "speakers": name_speakers}
     try:
-        if args[:1] == ["set-vault"]:
-            set_vault()
+        if args and args[0] in commands:
+            commands[args[0]]()
         else:
             analyse(args[0] if args else "")
     except Failure as e:

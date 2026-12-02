@@ -19,6 +19,7 @@ SHIPPED_PROMPTS = HERE.parent.parent / "meeting-recorder/.config/omarchy-meeting
 FAKE_RECORDER = """#!/bin/bash
 [ "$1" = ask ] || exit 2
 printf '%s' "$2" > "$FAKE_LOG/prompt"
+printf '%s\n=====\n' "$2" >> "$FAKE_LOG/prompts"
 cat > "$FAKE_LOG/stdin"
 if [ -n "${FAKE_FAIL:-}" ]; then echo "Claude is not logged in" >&2; exit 1; fi
 printf '%s\\n' "$FAKE_ANSWER"
@@ -29,6 +30,7 @@ cat > "$FAKE_LOG/clipboard"
 # zenity prints $FAKE_ZENITY, or exits 1 (Cancel) when it is unset.
 FAKE_ZENITY = """#!/bin/bash
 printf '%s\\n' "$*" >> "$FAKE_LOG/zenity-args"
+for a in "$@"; do case "$a" in --filename=*) cat "${a#--filename=}" >> "$FAKE_LOG/zenity-shown" ;; esac; done
 [ -n "${FAKE_ZENITY+x}" ] || exit 1
 printf '%s\\n' "$FAKE_ZENITY"
 """
@@ -74,6 +76,10 @@ class Base(unittest.TestCase):
         self.prompts.mkdir()
         (self.prompts / "action-items.md").write_text("# Action items\n\nList the action items.\n")
         (self.prompts / "notes.md").write_text("# Meeting notes\n\nWrite notes.\n")
+        for special in ("ask", "speakers", "since-last-time"):
+            shipped = SHIPPED_PROMPTS / f"{special}.md"
+            if shipped.exists():
+                (self.prompts / shipped.name).write_text(shipped.read_text())
 
         self.meeting = self.tmp / "meetings/202612020959 Weekly sync"
         self.meeting.mkdir(parents=True)
@@ -148,6 +154,15 @@ class WritesTheNote(Base):
         query = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)
         self.assertEqual(query["vault"], ["My Vault"])
         self.assertEqual(query["file"], ["voice/Omarchy Meeting Recorder/2026-12-02 Weekly sync"])
+
+    def test_a_long_title_still_fits_the_apps_200_character_line(self):
+        title = "Quarterly planning with the whole regional operations team " * 3
+        r = self.run_script("action-items", FAKE_ANSWER="x", MEETING_TITLE=title)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertLessEqual(len(self.the_note().stem), 80)
+        line = self.last_line(r.stdout)
+        url = next(w for w in line.split() if w.startswith("obsidian://"))
+        self.assertIn(url, line[:200])
 
     def test_the_answer_is_copied(self):
         self.run_script("action-items", FAKE_ANSWER="- [ ] send it")
@@ -299,8 +314,191 @@ class Errors(Base):
         self.assertIn("Meeting Recorder action", r.stderr)
 
     def test_shipped_prompts_exist(self):
-        for kind in ("notes", "action-items", "takeaways"):
+        for kind in ("notes", "action-items", "takeaways", "follow-up-email", "ask",
+                     "speakers", "since-last-time"):
             self.assertTrue((SHIPPED_PROMPTS / f"{kind}.md").read_text().startswith("# "), kind)
+
+    def test_every_action_in_the_config_has_a_command_that_exists(self):
+        config = (SHIPPED_PROMPTS.parent / "config.toml").read_text()
+        for arg in ("notes", "action-items", "takeaways", "follow-up-email", "ask",
+                    "speakers", "set-vault"):
+            self.assertIn(f'"~/.local/bin/meeting-analyze {arg}"', config)
+
+
+class NamesSpeakers(Base):
+    def manifest(self):
+        return json.loads((self.meeting / "Weekly sync.meeting-recorder").read_text())
+
+    def test_confirmed_names_go_into_the_transcript_and_the_manifest(self):
+        r = self.run_script("speakers", FAKE_ANSWER='{"Remote 2": "Sam Ortiz"}',
+                            FAKE_ZENITY="Remote 2 = Sam Ortiz")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        transcript = (self.meeting / "transcript.md").read_text()
+        self.assertIn("**[00:09] Sam Ortiz:** Sounds good.", transcript)
+        self.assertNotIn("Remote 2", transcript)
+        self.assertEqual(self.manifest()["speakers"], ["Maya Lee", "Joel", "Sam Ortiz"])
+        self.assertIn("Remote 2 = Sam Ortiz", (self.log / "zenity-shown").read_text())
+        self.assertIn("Sam Ortiz", self.last_line(r.stdout))
+
+    def test_your_edit_in_the_dialog_wins(self):
+        self.run_script("speakers", FAKE_ANSWER='{"Remote 2": "Sam Ortiz"}',
+                        FAKE_ZENITY="Remote 2 = Samantha Ortiz")
+        self.assertIn("**[00:09] Samantha Ortiz:**", (self.meeting / "transcript.md").read_text())
+
+    def test_a_line_left_empty_keeps_the_label(self):
+        self.run_script("speakers", FAKE_ANSWER='{"Remote 2": "Sam Ortiz"}', FAKE_ZENITY="Remote 2 =")
+        self.assertIn("**[00:09] Remote 2:**", (self.meeting / "transcript.md").read_text())
+
+    def test_cancel_changes_nothing(self):
+        r = self.run_script("speakers", FAKE_ANSWER='{"Remote 2": "Sam Ortiz"}')
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual((self.meeting / "transcript.md").read_text(), TRANSCRIPT)
+        self.assertEqual(self.last_line(r.stderr), "Cancelled")
+
+    def test_an_answer_in_a_code_block_and_unknown_labels(self):
+        answer = '```json\n{"Remote 2": "Sam Ortiz", "Maya Lee": "Someone", "Speaker 9": "X"}\n```'
+        self.run_script("speakers", FAKE_ANSWER=answer, FAKE_ZENITY="Remote 2 = Sam Ortiz")
+        shown = (self.log / "zenity-shown").read_text()
+        self.assertIn("Remote 2 = Sam Ortiz", shown)
+        self.assertNotIn("Maya Lee =", shown)
+        self.assertNotIn("Speaker 9", shown)
+
+    def test_when_claude_cannot_tell_there_is_no_dialog(self):
+        r = self.run_script("speakers", FAKE_ANSWER="{}", FAKE_ZENITY="Remote 2 = X")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertFalse((self.log / "zenity-args").exists())
+        self.assertIn("Remote 2", self.last_line(r.stdout))
+
+    def test_everyone_named_already_does_not_ask_claude(self):
+        r = self.run_script("speakers", FAKE_ANSWER="{}", MEETING_SPEAKERS="Maya Lee\nJoel")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertFalse((self.log / "prompt").exists())
+
+    def test_the_prompt_has_the_unnamed_labels_and_the_people_file(self):
+        ctx = self.vault / "Z/meeting-recorder"
+        ctx.mkdir(parents=True)
+        (ctx / "people.md").write_text("Sam Ortiz: designer")
+        self.run_script("speakers", FAKE_ANSWER="{}")
+        prompt = (self.log / "prompt").read_text()
+        self.assertIn("Remote 2", prompt)
+        self.assertIn("Sam Ortiz: designer", prompt)
+
+    def test_the_vault_note_follows_the_rename(self):
+        self.run_script("action-items", FAKE_ANSWER="x")
+        self.run_script("speakers", FAKE_ANSWER='{"Remote 2": "Sam Ortiz"}',
+                        FAKE_ZENITY="Remote 2 = Sam Ortiz")
+        text = self.the_note().read_text()
+        self.assertIn("**[00:09] Sam Ortiz:**", text)
+        self.assertIn('"[[Sam Ortiz]]"', text)
+
+
+class AsksAnything(Base):
+    def test_your_question_goes_to_claude_and_the_answer_into_the_note(self):
+        r = self.run_script("ask", FAKE_ZENITY="What did Maya want?", FAKE_ANSWER="The invoice.")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("What did Maya want?", (self.log / "prompt").read_text())
+        text = self.the_note().read_text()
+        self.assertIn("## Ask: What did Maya want?", text)
+        self.assertIn("The invoice.", text)
+        self.assertLess(text.index("The invoice."), text.index("## Transcript"))
+
+    def test_the_same_question_replaces_a_new_one_adds(self):
+        self.run_script("ask", FAKE_ZENITY="Q one", FAKE_ANSWER="A1")
+        self.run_script("ask", FAKE_ZENITY="Q two", FAKE_ANSWER="A2")
+        self.run_script("ask", FAKE_ZENITY="Q one", FAKE_ANSWER="A1 again")
+        text = self.the_note().read_text()
+        self.assertEqual(text.count("## Ask: Q one"), 1)
+        self.assertIn("A1 again", text)
+        self.assertNotIn("A1\n", text)
+        self.assertIn("A2", text)
+
+    def test_recent_questions_are_offered(self):
+        self.run_script("ask", FAKE_ZENITY="Earlier question", FAKE_ANSWER="x")
+        self.run_script("ask", FAKE_ZENITY="Later", FAKE_ANSWER="x")
+        last_dialog = (self.log / "zenity-args").read_text().strip().splitlines()[-1]
+        self.assertIn("Earlier question", last_dialog)
+
+    def test_cancel_or_empty_asks_nothing(self):
+        for zenity in (None, ""):
+            env = {"FAKE_ANSWER": "x"}
+            if zenity is not None:
+                env["FAKE_ZENITY"] = zenity
+            r = self.run_script("ask", **env)
+            self.assertNotEqual(r.returncode, 0)
+            self.assertFalse((self.log / "prompt").exists())
+
+
+class ChecksQuotes(Base):
+    ANSWER = "\n".join([
+        '- "can you send the invoice by friday" (Maya Lee) [00:01]',
+        '- "We will double the budget next year" (Maya Lee) [00:03]',
+        '- Maya said it was "a total disaster for everyone" overall.',
+        '- "Yes, I will" (Joel) [00:01]',
+        '- Joel agreed [00:06].',
+        '- Something at [45:00].',
+        '- It "sounds good" to them.',
+    ])
+
+    def text(self):
+        r = self.run_script("action-items", FAKE_ANSWER=self.ANSWER)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.output = r.stdout
+        body = self.the_note().read_text()
+        return body.split("<!-- claude:action-items -->")[1].split("<!-- /claude:action-items -->")[0]
+
+    def test_quotes_and_timestamps(self):
+        text = self.text()
+        self.assertIn('"can you send the invoice by friday" (Maya Lee) [00:01]', text)
+        self.assertNotIn("double the budget", text)
+        self.assertIn("it was *a total disaster for everyone* overall", text)
+        self.assertIn('"Yes, I will" (Joel) [00:05]', text)
+        self.assertIn("Joel agreed [00:05].", text)
+        self.assertNotIn("45:00", text)
+        self.assertIn("- Something at.", text)
+        self.assertIn('It "sounds good" to them.', text)  # too short to check
+        self.assertIn("quote", self.last_line(self.output))
+
+
+class FollowsUp(Base):
+    def other_meeting(self, id, title, date, speakers):
+        d = self.tmp / "meetings" / id
+        d.mkdir(parents=True)
+        (d / "transcript.md").write_text(TRANSCRIPT)
+        return {"MEETING_DIR": str(d), "MEETING_TRANSCRIPT": str(d / "transcript.md"),
+                "MEETING_MANIFEST": None, "MEETING_TITLE": title, "MEETING_DATE": date,
+                "MEETING_SPEAKERS": speakers}
+
+    def test_notes_say_what_happened_since_the_last_meeting_with_them(self):
+        before = self.other_meeting("202611251000 Weekly sync", "Weekly sync", "2026-11-25 10:00",
+                                    "Maya Lee\nJoel")
+        self.run_script("notes", FAKE_ANSWER="OLD NOTES", **before)
+        old = self.the_note()
+        (self.log / "prompts").unlink()
+        self.run_script("notes", FAKE_ANSWER="NEW")
+        prompts = (self.log / "prompts").read_text()
+        self.assertIn("OLD NOTES", prompts)
+        new = next(f for f in self.notes_dir().glob("*.md") if f != old)
+        text = new.read_text()
+        self.assertIn("## Since last time", text)
+        self.assertIn(f"[[{old.stem}]]", text)
+        self.assertLess(text.index("## Since last time"), text.index("## Meeting notes"))
+        self.assertIn(f"[[{new.stem}]]", old.read_text())
+
+    def test_no_earlier_meeting_with_them_means_one_call(self):
+        before = self.other_meeting("202611251000 Other", "Other", "2026-11-25 10:00",
+                                    "Pat Doe\nJoel")
+        self.run_script("notes", FAKE_ANSWER="OLD", **before)
+        (self.log / "prompts").unlink()
+        self.run_script("notes", FAKE_ANSWER="NEW")
+        self.assertEqual((self.log / "prompts").read_text().count("====="), 1)
+
+    def test_a_later_meeting_is_not_last_time(self):
+        after = self.other_meeting("202612091000 Weekly sync", "Weekly sync", "2026-12-09 10:00",
+                                   "Maya Lee\nJoel")
+        self.run_script("notes", FAKE_ANSWER="LATER", **after)
+        (self.log / "prompts").unlink()
+        self.run_script("notes", FAKE_ANSWER="NEW")
+        self.assertEqual((self.log / "prompts").read_text().count("====="), 1)
 
 
 if __name__ == "__main__":
