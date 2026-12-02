@@ -929,5 +929,22 @@ class HandsOff(Base):
         self.assertIn("202612010900 One", r.stderr)
 
 
+class Shipped(unittest.TestCase):
+    package = HERE.parent.parent / "meeting-recorder"
+
+    def test_the_copy_runs_by_itself_after_every_recording(self):
+        import tomllib
+        config = tomllib.loads((self.package / ".config/omarchy-meeting-recorder/config.toml").read_text())
+        auto = [a for a in config["action"] if a.get("auto")]
+        self.assertEqual([a["command"] for a in auto], ["~/.local/bin/meeting-analyze handoff"])
+
+    def test_a_daily_timer_copies_what_changed_later(self):
+        units = self.package / ".config/systemd/user"
+        self.assertIn("meeting-analyze handoff --all", (units / "meeting-handoff.service").read_text())
+        timer = (units / "meeting-handoff.timer").read_text()
+        self.assertIn("OnCalendar=daily", timer)
+        self.assertIn("Persistent=true", timer)
+
+
 if __name__ == "__main__":
     unittest.main()

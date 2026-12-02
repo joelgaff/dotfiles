@@ -1,0 +1,8 @@
+[Unit]
+Description=Copy meetings to the archive
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/meeting-analyze handoff --all
+Nice=10

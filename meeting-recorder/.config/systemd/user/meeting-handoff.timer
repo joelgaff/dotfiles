@@ -1,0 +1,11 @@
+[Unit]
+Description=Copy meetings to the archive every day
+
+[Timer]
+OnCalendar=daily
+# If the machine was off or asleep then, run when it is back.
+Persistent=true
+RandomizedDelaySec=30m
+
+[Install]
+WantedBy=timers.target
