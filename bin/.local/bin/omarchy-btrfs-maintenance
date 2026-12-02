@@ -66,9 +66,14 @@ report() {
 
   echo
   bold "Timers"
-  local t
+  local t sched
   for t in "${TIMERS[@]}" "$WATCHER"; do
-    printf '  %-32s %s\n' "$t" "$(systemctl is-enabled "$t" 2>&1)"
+    # Report the schedule actually in force, not the one in the config file.
+    # A timer still reading "monthly" when the config says weekly means
+    # btrfsmaintenance-refresh has not run since the config was written.
+    sched=$(systemctl cat "$t" 2>/dev/null |
+      awk -F= '/^OnCalendar=/ {v=$2} END {if (v) print "  (" v ")"}')
+    printf '  %-32s %s%s\n' "$t" "$(systemctl is-enabled "$t" 2>&1)" "$sched"
   done
   systemctl list-timers --all 2>/dev/null |
     grep -E 'btrfs' | sed 's/^/  /' || true
@@ -120,6 +125,15 @@ bold "Enabling timers"
 # without re-running this script.
 sudo systemctl enable --now "$WATCHER" "${TIMERS[@]}" ||
   die "Could not enable timers."
+
+# The packaged timers hardcode OnCalendar=monthly. btrfsmaintenance-refresh
+# rewrites them from BTRFS_*_PERIOD, but the .path unit only fires when the
+# config file CHANGES -- enabling the watcher after writing the config means it
+# never fires, and a "weekly" setting silently stays monthly. So trigger the
+# refresh once, explicitly, every run.
+bold "Applying the configured schedule"
+sudo systemctl start btrfsmaintenance-refresh.service ||
+  warn "  Refresh failed; timers may still be on the packaged schedule."
 
 # ------------------------------------------------------------- immediate ---
 
