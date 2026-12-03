@@ -13,10 +13,15 @@
 # prompt is used. Import audio files… (also `meeting-analyze import <files>`)
 # makes meetings of audio files, like the app's own import, in the background.
 # Each machine picks its vault once with "Set Obsidian vault for this machine".
+
 # Copy to home server copies the meeting folder to the archive named in
 # ~/.config/meeting-analyze/archive (host:folder, per machine) and checks the
 # copy. It runs by itself after every transcript; meeting-handoff.timer copies
 # later changes daily (systemctl --user enable --now meeting-handoff.timer).
+[[action]]
+name = "Copy to home server"
+command = "~/.local/bin/meeting-analyze handoff"
+auto = true
 
 [[action]]
 name = "Meeting notes (Claude)"
@@ -61,8 +66,3 @@ command = "~/.local/bin/meeting-analyze import"
 [[action]]
 name = "Set Obsidian vault for this machine"
 command = "~/.local/bin/meeting-analyze set-vault"
-
-[[action]]
-name = "Copy to home server"
-command = "~/.local/bin/meeting-analyze handoff"
-auto = true
