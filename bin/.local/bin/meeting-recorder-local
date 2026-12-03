@@ -1,0 +1,215 @@
+#!/usr/bin/env python3
+"""Keep track of a locally built Omarchy Meeting Recorder.
+
+While your pull requests wait upstream, you can run a build that has them,
+installed to /usr/local/bin so it wins over the package. This tells you when
+that build needs refreshing and when a release has caught up, so the local
+build can go and the package's updates take effect again.
+
+Usage:
+  meeting-recorder-local check [--notify]   # what to do now; --notify sends a
+                                            # desktop notification (once per news)
+  meeting-recorder-local rebuild [PR...]    # build upstream main + the open PRs
+                                            # (default: the ones in your build)
+
+Environment: MRL_REPO (default ~/Work/omarchy-meeting-recorder, with upstream as
+"origin"), MRL_UPSTREAM (owner/name, default from origin's URL), MRL_OVERRIDE
+(default /usr/local/bin/omarchy-meeting-recorder).
+"""
+
+import filecmp
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+HOME = Path.home()
+REPO = Path(os.environ.get("MRL_REPO", HOME / "Work/omarchy-meeting-recorder"))
+OVERRIDE = Path(os.environ.get("MRL_OVERRIDE", "/usr/local/bin/omarchy-meeting-recorder"))
+STATE = Path(os.environ.get("XDG_STATE_HOME", HOME / ".local/state")) / "meeting-recorder-local"
+CACHE = Path(os.environ.get("XDG_CACHE_HOME", HOME / ".cache")) / "meeting-recorder-local"
+BUILD = STATE / "build.json"        # what the installed local build holds
+PENDING = CACHE / "pending.json"    # what the last rebuild holds, until installed
+BUILT = CACHE / "omarchy-meeting-recorder"
+SRC = CACHE / "src"
+# Upstream changes to these don't change the app, so they're no reason to rebuild.
+NOT_CODE = [":(exclude)*.md", ":(exclude)screenshots", ":(exclude)docs"]
+
+
+def die(msg):
+    print(f"meeting-recorder-local: {msg}", file=sys.stderr)
+    sys.exit(1)
+
+
+def git(*args, cwd=REPO, check=True):
+    r = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True)
+    if check and r.returncode != 0:
+        die(f"git {' '.join(args)}: {r.stderr.strip()}")
+    return r
+
+
+def upstream():
+    if os.environ.get("MRL_UPSTREAM"):
+        return os.environ["MRL_UPSTREAM"]
+    url = git("remote", "get-url", "origin").stdout.strip()
+    m = re.search(r"github\.com[:/](.+?)(?:\.git)?$", url)
+    if not m:
+        die(f"origin ({url}) isn't on GitHub; set MRL_UPSTREAM")
+    return m.group(1)
+
+
+def pr_info(number):
+    r = subprocess.run(["gh", "pr", "view", str(number), "--repo", upstream(),
+                        "--json", "state,mergeCommit"], capture_output=True, text=True)
+    if r.returncode != 0:
+        die(f"can't read PR #{number}: {r.stderr.strip()}")
+    return json.loads(r.stdout)
+
+
+def version(text):
+    return tuple(int(n) for n in re.findall(r"\d+", text))
+
+
+def package_version():
+    r = subprocess.run(["pacman", "-Q", "omarchy-meeting-recorder"], capture_output=True, text=True)
+    if r.returncode != 0:
+        return None
+    return r.stdout.split()[-1].split("-")[0]
+
+
+def first_release_with(sha):
+    """The oldest vX.Y.Z tag that contains sha, or None."""
+    tags = git("tag", "--contains", sha, "--list", "v*").stdout.split()
+    return min(tags, key=version, default=None)
+
+
+def load(path):
+    try:
+        return json.loads(path.read_text())
+    except (OSError, ValueError):
+        return None
+
+
+def status():
+    """(message, needs_action)."""
+    pkg = package_version()
+    if not OVERRIDE.exists():
+        return f"Using the packaged build ({pkg or 'not installed'}); no local build.", False
+
+    # A rebuild that has since been installed becomes the build we track.
+    pending = load(PENDING)
+    if pending and BUILT.exists() and filecmp.cmp(BUILT, OVERRIDE, shallow=False):
+        STATE.mkdir(parents=True, exist_ok=True)
+        BUILD.write_text(json.dumps(pending))
+        PENDING.unlink()
+    build = load(BUILD)
+    if not build:
+        return (f"There's a local build at {OVERRIDE}, but I don't know what's in it. "
+                "Run: meeting-recorder-local rebuild <PR numbers>"), True
+
+    git("fetch", "-q", "--tags", "origin")
+    prs = {n: pr_info(n) for n in build["prs"]}
+    closed = [n for n, p in prs.items() if p["state"] == "CLOSED"]
+    open_ = [n for n, p in prs.items() if p["state"] == "OPEN"]
+    merged = {n: p["mergeCommit"]["oid"] for n, p in prs.items() if p["state"] == "MERGED"}
+    rm = f"sudo rm {OVERRIDE}"
+
+    if closed:
+        names = ", ".join(f"#{n}" for n in closed)
+        return (f"{names} was closed without being merged. To drop it, run: "
+                f"meeting-recorder-local rebuild {' '.join(str(n) for n in open_)}".rstrip()
+                + f" (or {rm} to go back to the package)."), True
+
+    if not open_:
+        releases = [first_release_with(sha) for sha in merged.values()]
+        if all(releases):
+            needed = max(releases, key=version)
+            if pkg and version(pkg) >= version(needed):
+                return (f"The package ({pkg}) has all your changes. "
+                        f"Remove the local build: {rm}"), True
+            return (f"Release {needed} has all your changes; you have {pkg or 'no package'}. "
+                    f"Update the package, then remove the local build: {rm}"), True
+        waiting = ", ".join(f"#{n}" for n, r in zip(merged, releases) if not r)
+        return f"Merged but not released yet: {waiting}. Keep the local build for now.", False
+
+    upstream_new = git("rev-list", "--no-merges", f"{build['base']}..origin/main",
+                       "--", ".", *NOT_CODE).stdout.split()
+    # Merged PRs of ours show up upstream too; they're already in the build.
+    ours = set()
+    for sha in merged.values():
+        ours.update(git("rev-list", "--no-merges", f"{sha}^1..{sha}", check=False).stdout.split())
+    new = len([c for c in upstream_new if c not in ours])
+    waiting = ", ".join(f"#{n}" for n in open_)
+    if new:
+        return (f"Upstream has {new} new change(s) your local build doesn't. "
+                "Run: meeting-recorder-local rebuild"), True
+    return f"Local build is up to date (waiting on {waiting}).", False
+
+
+def check(notify):
+    msg, act = status()
+    print(msg)
+    if notify and act:
+        last = STATE / "notified"
+        if not last.exists() or last.read_text() != msg:
+            subprocess.run(["notify-send", "Meeting Recorder local build", msg])
+            STATE.mkdir(parents=True, exist_ok=True)
+            last.write_text(msg)
+
+
+def rebuild(numbers):
+    if not numbers:
+        build = load(BUILD) or {}
+        numbers = build.get("prs", [])
+    numbers = [int(n) for n in numbers]
+    git("fetch", "-q", "--tags", "origin")
+    open_ = [n for n in numbers if pr_info(n)["state"] == "OPEN"]
+    base = git("rev-parse", "origin/main").stdout.strip()
+
+    CACHE.mkdir(parents=True, exist_ok=True)
+    if not (SRC / ".git").exists():
+        if SRC.exists():
+            shutil.rmtree(SRC)
+        git("worktree", "prune")
+        git("worktree", "add", "-q", "--detach", str(SRC), base)
+    git("merge", "--abort", cwd=SRC, check=False)
+    git("checkout", "-q", "--detach", "--force", base, cwd=SRC)
+    git("clean", "-qfdx", cwd=SRC)
+    for n in open_:
+        git("fetch", "-q", "origin", f"pull/{n}/head", cwd=SRC)
+        r = git("merge", "-q", "--no-edit", "-m", f"Merge PR #{n}", "FETCH_HEAD", cwd=SRC, check=False)
+        if r.returncode != 0:
+            git("merge", "--abort", cwd=SRC, check=False)
+            die(f"PR #{n} doesn't merge cleanly on top of upstream main; nothing built.")
+
+    env = dict(os.environ, CARGO_TARGET_DIR=str(CACHE / "target"))
+    if BUILT.exists():
+        BUILT.unlink()
+    for step in (["cargo", "test", "--release"], ["cargo", "build", "--release"]):
+        if subprocess.run(step, cwd=SRC, env=env).returncode != 0:
+            die(f"{' '.join(step)} failed; nothing to install.")
+    shutil.copy2(CACHE / "target/release/omarchy-meeting-recorder", BUILT)
+    PENDING.write_text(json.dumps({"prs": open_, "base": base}))
+    with_prs = ", ".join(f"#{n}" for n in open_) or "no PRs"
+    print(f"Built upstream main ({base[:7]}) with {with_prs}.")
+    print("Close the recorder, then install it with:")
+    print(f"  sudo install -m755 {BUILT} {OVERRIDE}")
+
+
+def main(argv):
+    if not argv or argv[0] in ("-h", "--help"):
+        print(__doc__)
+        return
+    if argv[0] == "check":
+        check("--notify" in argv[1:])
+    elif argv[0] == "rebuild":
+        rebuild(argv[1:])
+    else:
+        die(f"unknown command {argv[0]!r}; try --help")
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

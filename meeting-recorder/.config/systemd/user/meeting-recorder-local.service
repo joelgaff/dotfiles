@@ -1,0 +1,8 @@
+[Unit]
+Description=Check whether the local Meeting Recorder build needs a rebuild or can go
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/meeting-recorder-local check --notify
+Nice=10

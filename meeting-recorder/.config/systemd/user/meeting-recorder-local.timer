@@ -1,0 +1,12 @@
+[Unit]
+Description=Check the local Meeting Recorder build every day
+
+[Timer]
+OnCalendar=daily
+OnStartupSec=10min
+# If the machine was off or asleep then, run when it is back.
+Persistent=true
+RandomizedDelaySec=30m
+
+[Install]
+WantedBy=timers.target
