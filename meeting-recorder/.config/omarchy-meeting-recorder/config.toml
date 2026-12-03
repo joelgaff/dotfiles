@@ -12,6 +12,8 @@
 # voice-note): "Set recording type…" picks the type, and only changes which
 # prompt is used. Import audio files… (also `meeting-analyze import <files>`)
 # makes meetings of audio files, like the app's own import, in the background.
+# start = true: also on the recorder's start screen (needs the app with start
+# actions; older versions ignore it).
 # Each machine picks its vault once with "Set Obsidian vault for this machine".
 
 # Copy to home server copies the meeting folder to the archive named in
@@ -58,11 +60,14 @@ command = "~/.local/bin/meeting-analyze type"
 [[action]]
 name = "Open a past recording…"
 command = "~/.local/bin/meeting-analyze recordings"
+start = true   # also on the start screen
 
 [[action]]
 name = "Import audio files…"
 command = "~/.local/bin/meeting-analyze import"
+start = true   # also on the start screen
 
 [[action]]
 name = "Set Obsidian vault for this machine"
 command = "~/.local/bin/meeting-analyze set-vault"
+start = true   # also on the start screen
