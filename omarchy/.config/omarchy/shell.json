@@ -1,7 +1,14 @@
 {
   "bar": {
+    "background": "none",
     "layout": {
       "center": [],
+      "centerBegin": [],
+      "centerEnd": [
+        {
+          "id": "hawzhin.timebox"
+        }
+      ],
       "left": [
         {
           "id": "omarchy.workspaces"
@@ -12,14 +19,76 @@
       ],
       "right": [
         {
-          "hidden": [
-            "1Password_status_icon_1",
-            "TelegramDesktop"
+          "duration": 0,
+          "groupId": "group-1",
+          "icon": "group",
+          "id": "kristofferr.groups",
+          "items": [
+            {
+              "exec": "~/.config/omarchy/bar/scripts/voxtype-status",
+              "id": "voxtype",
+              "interval": 2,
+              "onClick": "omarchy-shell io.voxtype.settings open",
+              "tooltip": "Voxtype",
+              "type": "command"
+            },
+            {
+              "id": "jankeesvw.meeting-recorder"
+            },
+            {
+              "id": "omarchy.dropbox"
+            },
+            {
+              "id": "omarchy.monitor"
+            },
+            {
+              "id": "io.github.weedwhitesandwine.obsiduous"
+            },
+            {
+              "id": "jankeesvw.tesla"
+            },
+            {
+              "id": "reysu.things"
+            },
+            {
+              "activity": "Standing",
+              "barDisplay": "Icon",
+              "bedtime": "22:00",
+              "bedtimeLimitMg": "25",
+              "bodyWeightKg": "78",
+              "cupMode": "Today's intake",
+              "dailyLimitMg": "400",
+              "id": "io.github.sonderbydk.omacaffeine"
+            },
+            {
+              "id": "joelgaff.hatchbox",
+              "sortBy": "Most recent deploy"
+            },
+            {
+              "id": "io.github.ejuro.omamap"
+            },
+            {
+              "id": "joelgaff.voicenotes"
+            },
+            {
+              "id": "io.github.tahadx.reel",
+              "microphoneAudio": "on",
+              "webcam": "medium",
+              "webcamDevice": ""
+            },
+            {
+              "id": "nixfred.blip"
+            }
           ],
-          "id": "omarchy.tray"
+          "label": "Extra",
+          "showBorder": true,
+          "trigger": "hover"
         },
         {
           "id": "joelgaff.plain-english"
+        },
+        {
+          "id": "jankeesvw.time-machine"
         },
         {
           "id": "omarchy.keyboard-layout"
@@ -34,9 +103,6 @@
           "id": "io.github.thisisgm.omapods"
         },
         {
-          "id": "omarchy.microphone"
-        },
-        {
           "id": "omarchy.tailscale"
         },
         {
@@ -49,6 +115,9 @@
           "id": "omarchy.network"
         },
         {
+          "id": "omarchy.microphone"
+        },
+        {
           "id": "ssupt.audio-control"
         },
         {
@@ -58,42 +127,35 @@
           "id": "omarchy.indicators"
         },
         {
-          "id": "io.github.tahadx.reel",
-          "webcam": "medium",
-          "webcamDevice": "",
-          "microphoneAudio": "on"
-        },
-        {
           "id": "omarchy.system-update"
         },
         {
-          "id": "omarchy.elsewhen",
           "cities": [
             {
               "name": "Los Angeles",
               "zone": "America/Los_Angeles"
             },
             {
-              "name": "Azores",
-              "zone": "Atlantic/Azores",
               "lat": 37.74058,
               "lon": -25.67282,
-              "region": "PT",
+              "name": "Azores",
               "people": [
                 "Greg"
-              ]
+              ],
+              "region": "PT",
+              "zone": "Atlantic/Azores"
             },
             {
               "name": "New York",
               "zone": "America/New_York"
             }
-          ]
+          ],
+          "id": "omarchy.elsewhen"
         },
         {
           "id": "omarchy.weather"
         },
         {
-          "id": "sirwizardlizard.calendar",
           "calendarColors": {},
           "calendarNames": {},
           "customDayEndHour": 24,
@@ -104,6 +166,7 @@
           "defaultView": "week",
           "format": "ddd d MMM {h12}:mm:ss",
           "formatAlt": "d MMMM 'W'ww yyyy",
+          "id": "sirwizardlizard.calendar",
           "provider": "evolution-data-server",
           "reminderMinutes": 10,
           "showDayPanel": true,
@@ -111,63 +174,21 @@
           "timeFormat": "12h",
           "verticalFormat": "HH\n—\nmm",
           "weekStartDay": 0
+        },
+        {
+          "duration": 0,
+          "groupId": "group-2",
+          "icon": "group",
+          "id": "kristofferr.groups",
+          "items": [],
+          "label": "Groups settings",
+          "role": "manager",
+          "trigger": "hover"
         }
       ],
-      "centerBegin": [],
-      "centerEnd": [
-        {
-          "id": "hawzhin.timebox"
-        }
-      ],
-      "tray": [
-        {
-          "id": "jankeesvw.meeting-recorder"
-        },
-        {
-          "id": "nixfred.blip"
-        },
-        {
-          "id": "jankeesvw.time-machine"
-        },
-        {
-          "id": "joelgaff.voicenotes"
-        },
-        {
-          "id": "io.github.ejuro.omamap"
-        },
-        {
-          "id": "joelgaff.hatchbox",
-          "sortBy": "Most recent deploy"
-        },
-        {
-          "activity": "Standing",
-          "barDisplay": "Icon",
-          "bedtime": "22:00",
-          "bedtimeLimitMg": "25",
-          "bodyWeightKg": "78",
-          "cupMode": "Today's intake",
-          "dailyLimitMg": "400",
-          "id": "io.github.sonderbydk.omacaffeine"
-        },
-        {
-          "id": "reysu.things"
-        },
-        {
-          "id": "jankeesvw.tesla"
-        },
-        {
-          "id": "io.github.weedwhitesandwine.obsiduous"
-        },
-        {
-          "id": "omarchy.monitor"
-        },
-        {
-          "id": "omarchy.dropbox"
-        }
-      ]
+      "tray": []
     },
-    "position": "top",
-    "transparent": false
+    "position": "top"
   },
   "cloneSourceRestores": [
     "sirwizardlizard.calendar",
@@ -188,6 +209,42 @@
     },
     {
       "id": "io.github.diyaclanker.omacapture"
+    },
+    {
+      "id": "io.voxtype.settings"
+    },
+    {
+      "id": "omarchy.dropbox"
+    },
+    {
+      "id": "omarchy.monitor"
+    },
+    {
+      "id": "io.github.weedwhitesandwine.obsiduous"
+    },
+    {
+      "id": "jankeesvw.tesla"
+    },
+    {
+      "id": "reysu.things"
+    },
+    {
+      "id": "io.github.sonderbydk.omacaffeine"
+    },
+    {
+      "id": "joelgaff.hatchbox"
+    },
+    {
+      "id": "io.github.ejuro.omamap"
+    },
+    {
+      "id": "joelgaff.voicenotes"
+    },
+    {
+      "id": "io.github.tahadx.reel"
+    },
+    {
+      "id": "nixfred.blip"
     }
   ],
   "version": 1
