@@ -5,6 +5,7 @@ clipboard and dialogs are faked, so no transcript leaves the machine.
 """
 import json
 import os
+import shutil
 import subprocess
 import tempfile
 import textwrap
@@ -788,6 +789,44 @@ class PastRecordings(Base):
         r = self.run_script("recordings")
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("No recordings", self.last_line(r.stderr))
+class PastRecordingsInTheArchive(Base):
+    """The archive of another machine is mounted at the same path under ~."""
+    add = PastRecordings.add
+    options = PastRecordings.options
+
+    def setUp(self):
+        super().setUp()
+        self.coaching = self.add("202612020959 Coaching call", "Coaching call", 1796205540, 58,
+                               ["Joel", "Sam Rivera"])
+        (self.config / "meeting-analyze").mkdir(parents=True, exist_ok=True)
+        (self.config / "meeting-analyze/archive").write_text("homeserver:Audio/meetings\n")
+        self.mount = self.home / "Audio/meetings"
+        self.gone = self.mount / "202609010900 Spring review"
+        self.gone.mkdir(parents=True)
+        (self.gone / "Spring review.meeting-recorder").write_text(json.dumps(
+            {"title": "Spring review", "started_at": 1788253200, "duration_secs": 600, "speakers": []}))
+        (self.mount / self.coaching.name).mkdir()  # still here too: listed once
+
+    def test_archived_recordings_are_listed_too_and_marked(self):
+        self.run_script("recordings")
+        opts = self.options()
+        self.assertEqual(len(opts), 2)
+        self.assertIn("Spring review", opts[1])
+        self.assertIn("archive", opts[1])
+        self.assertNotIn("archive", opts[0])
+
+    def test_an_archived_recording_opens_from_the_archive(self):
+        self.run_script("recordings")
+        r = self.run_script("recordings", FAKE_MENU=self.options()[1].split("\t", 1)[1])
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(f"open {self.gone}", (self.log / "opened").read_text())
+
+    def test_without_the_mount_only_local_recordings_show(self):
+        shutil.rmtree(self.mount.parent)
+        self.run_script("recordings")
+        self.assertEqual(len(self.options()), 1)
+
+
 # ssh runs the command here, with $HOME as the remote home.
 FAKE_SSH = """#!/bin/bash
 echo "$1" >> "$FAKE_LOG/ssh-hosts"

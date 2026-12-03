@@ -15,7 +15,8 @@ Actions for Omarchy Meeting Recorder, in
 Commands: <kind> (any prompts/<kind>.md), ask (a question of your own, typed
 in a dialog), speakers (names the unnamed speakers, after you confirm them),
 preview (shows a section of the note in the recorder, beside the
-transcript), recordings (pick any past recording and open it in the recorder), type (meeting, family conversation or personal voice note: picks
+transcript), recordings (pick any past recording, here or in the archive,
+and open it in the recorder), type (meeting, family conversation or personal voice note: picks
 prompts/<kind>.<type>.md when there is one), import [--type T] [files]
 (makes meetings of audio files, in the background when picked in a dialog),
 set-vault, handoff [--all] (copies the meeting folder, or every meeting, to
@@ -1025,7 +1026,10 @@ def list_recordings():
     mine = {me, me.split(" ")[0]} if me else set()
     in_vault = notes_in_vault()
     rows = []
-    for folder in meetings_dir().iterdir() if meetings_dir().is_dir() else []:
+    here = list(meetings_dir().iterdir()) if meetings_dir().is_dir() else []
+    names = {f.name for f in here}
+    archived = [f for f in archive_here().iterdir() if f.name not in names] if archive_here() else []
+    for folder in here + archived:
         if not folder.is_dir() or folder.name.startswith("."):
             continue
         stamp, _, rest = folder.name.partition(" ")
@@ -1055,6 +1059,8 @@ def list_recordings():
             parts.append(TYPES[kind])
         if folder.name in in_vault:
             parts.append("in Obsidian")
+        if folder in archived:
+            parts.append("archive")
         rows.append((started, folder, title, " · ".join(parts), kind))
     return sorted(rows, key=lambda r: r[0], reverse=True)
 
@@ -1093,6 +1099,17 @@ def archive():
         return None, os.path.expanduser(where)
     host, folder = where.split(":", 1)
     return host, folder
+
+
+def archive_here():
+    """The archive as a folder on this machine: the folder itself, or where
+    another machine's is mounted (the same path under ~). None if it is not there."""
+    try:
+        host, folder = archive()
+    except Failure:
+        return None
+    path = home() / folder if host else Path(folder)
+    return path if path.is_dir() else None
 
 
 def at_archive(host, *command):
