@@ -56,3 +56,6 @@ if o.dictation_installed and o.dictation_installed() then
   o.bind("SUPER + CTRL + X", "Toggle dictation", "omarchy-dictation toggle")
   o.bind_hold("F9", "Start dictation (push-to-talk)", "omarchy-dictation start", "Stop dictation (push-to-talk)", "omarchy-dictation stop")
 end
+
+-- Timebox daily planner (plugin hawzhin.timebox, from joelgaff/timebox fork).
+o.bind("SUPER + D", "Timebox planner", "omarchy-shell shell toggle hawzhin.timebox")
