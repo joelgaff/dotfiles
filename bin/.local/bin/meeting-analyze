@@ -156,22 +156,37 @@ def find_vault():
     raise Failure(f"Which Obsidian vault? Run {SET_VAULT}")
 
 
-def set_vault():
-    vaults = obsidian_vaults()
-    args = ["zenity", "--list", "--title", SET_VAULT, "--text", "Meeting notes go to this vault",
-            "--column", "Vault", "--hide-header", "--width", "500", "--height", "300"]
-    other = "Another folder…"
-    picked = subprocess.run(args + [str(v) for v in vaults] + [other],
-                            capture_output=True, text=True)
-    choice = picked.stdout.strip()
+# --- Omarchy's own menus, in the theme, instead of separate dialog windows -------
+
+def menu_select(prompt, options, *menu_args):
+    """The option picked in Omarchy's menu (with --multiple, the JSON list of
+    them). Escape is Failure("Cancelled")."""
+    picked = subprocess.run(["omarchy-menu-select", prompt, "--", *menu_args],
+                            input="\n".join(options) + "\n", capture_output=True, text=True)
+    choice = picked.stdout.rstrip("\n")
     if picked.returncode != 0 or not choice:
         raise Failure("Cancelled")
+    return choice
+
+
+def menu_input(prompt, width=700):
+    """Text typed into Omarchy's prompt, on one line. Escape or nothing typed
+    is Failure("Cancelled")."""
+    picked = subprocess.run(["omarchy-menu-input", prompt, "--width", str(width)],
+                            capture_output=True, text=True)
+    text = " ".join(picked.stdout.split())
+    if picked.returncode != 0 or not text:
+        raise Failure("Cancelled")
+    return text
+
+
+def set_vault():
+    vaults = obsidian_vaults()
+    other = "Another folder…"
+    choice = menu_select("Meeting notes go to this vault", [str(v) for v in vaults] + [other],
+                         "--width", "600")
     if choice == other:
-        picked = subprocess.run(["zenity", "--file-selection", "--directory", "--title", SET_VAULT],
-                                capture_output=True, text=True)
-        choice = picked.stdout.strip()
-        if picked.returncode != 0 or not choice:
-            raise Failure("Cancelled")
+        choice = os.path.expanduser(menu_input("Folder of the Obsidian vault"))
     if not Path(choice).is_dir():
         raise Failure(f"{choice} is not a folder")
     save_vault(choice)
@@ -502,17 +517,11 @@ def save_type(folder, kind):
 
 def choose_type(current, title):
     """The type picked in a dialog; None when cancelled."""
-    rows = []
-    for key, label in TYPES.items():
-        rows += ["TRUE" if key == current else "FALSE", label]
-    picked = subprocess.run(
-        ["zenity", "--list", "--radiolist", "--title", title, "--text",
-         "Only changes how Claude writes the notes", "--column", "", "--column", "Type",
-         "--hide-header", "--width", "400", "--height", "260", *rows],
-        capture_output=True, text=True)
-    if picked.returncode != 0:
+    try:
+        label = menu_select(title, list(TYPES.values()), "--width", "460",
+                            "--selected", TYPES.get(current, TYPES["meeting"]))
+    except Failure:
         return None
-    label = picked.stdout.strip()
     return next((k for k, v in TYPES.items() if v == label), "meeting")
 
 
@@ -643,14 +652,14 @@ def ask_anything():
     meeting = Meeting()
     vault = find_vault()
     history = load_history()
-    picked = subprocess.run(
-        ["zenity", "--entry", "--title", "Ask Claude about this meeting", "--width", "700",
-         "--text", f"{meeting.title}\nWhat do you want to know, or have done with it?",
-         "", *history],
-        capture_output=True, text=True)
-    question = " ".join(picked.stdout.split())
-    if picked.returncode != 0 or not question:
-        raise Failure("Cancelled")
+    new = "New question…"
+    question = new
+    if history:  # a question asked before is one pick away
+        question = menu_select(f"Ask Claude about {meeting.title}", [new, *history],
+                               "--width", "700")
+    if question == new:
+        question = menu_input(f"Ask Claude about {meeting.title}: what do you want to know, "
+                              "or have done with it?")
     f = history_file()
     f.parent.mkdir(parents=True, exist_ok=True)
     f.write_text(json.dumps([question] + [q for q in history if q != question][:HISTORY_SIZE - 1],
@@ -707,25 +716,16 @@ def name_speakers():
         print(f"Claude couldn't tell who {who} {'is' if len(unnamed) == 1 else 'are'}")
         return
 
-    with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False) as f:
-        f.write("\n".join(f"{k} = {proposed.get(k, '')}" for k in unnamed) + "\n")
-        shown = f.name
+    # All ticked: untick a wrong one, and rename that speaker in the recorder.
+    rows = {f"{label} → {name}": (label, name) for label, name in proposed.items()}
+    selected = [a for row in rows for a in ("--selected", row)]
+    picked = menu_select("Name speakers: untick any that are wrong", list(rows),
+                         "--multiple", "--width", "560", *selected)
     try:
-        picked = subprocess.run(
-            ["zenity", "--text-info", "--editable", "--title",
-             "Name speakers: fix or clear a name, then OK", f"--filename={shown}",
-             "--width", "500", "--height", "300"],
-            capture_output=True, text=True)
-    finally:
-        os.unlink(shown)
-    if picked.returncode != 0:
-        raise Failure("Cancelled")
-    renames = {}
-    for line in picked.stdout.splitlines():
-        label, sep, name = line.partition("=")
-        label, name = label.strip(), name.strip()
-        if sep and label in unnamed and name and name != label:
-            renames[label] = name
+        kept = json.loads(picked)
+    except ValueError:
+        kept = [picked]
+    renames = dict(rows[r] for r in kept if r in rows)
     if not renames:
         print("No names changed")
         return
@@ -964,6 +964,56 @@ def notify(summary, body=""):
         pass
 
 
+def recent_audio(limit=300):
+    """Audio and video in the usual folders, newest first, as {menu row: path}.
+    A meeting's own audio is not offered."""
+    h = home()
+    folders = [h / "Dropbox/Apps/Voice Memos", h / "Downloads", h / "Desktop", h / "Music",
+               h / "Documents"]
+    skip = meetings_dir().resolve()
+    found = []
+    for folder in folders:
+        if not folder.is_dir():
+            continue
+        for root, dirs, names in os.walk(folder):
+            dirs[:] = [d for d in dirs if not d.startswith(".")
+                       and (Path(root) / d).resolve() != skip]
+            for name in names:
+                if name.startswith(".") or name.rsplit(".", 1)[-1].lower() not in AUDIO:
+                    continue
+                f = Path(root) / name
+                try:
+                    found.append((f.stat().st_mtime, f))
+                except OSError:
+                    pass
+    found.sort(reverse=True)
+    rows = {}
+    for _, f in found[:limit]:
+        where = str(f.parent.relative_to(h)) if f.parent.is_relative_to(h) else str(f.parent)
+        rows[f"{f.name}\t{where}"] = f
+    return rows
+
+
+def pick_audio_files():
+    rows = recent_audio()
+    if not rows:
+        raise Failure("No audio files in Downloads, Desktop, Music or Documents; "
+                      "pass the files to import instead")
+    # "<glyph>\t<name>\t<folder>": the menu shows the folder under the name
+    # and returns "<name>\t<folder>".
+    options = [f"{ICONS['voice-note']}\t{row}" for row in rows]
+    picked = menu_select("Import audio files as meetings", options, "--multiple",
+                         "--width", "800", "--maxheight", "560")
+    try:
+        chosen = json.loads(picked)
+    except ValueError:
+        chosen = [picked]
+    files = [rows[c] for c in chosen if c in rows]
+    if not files:
+        raise Failure("Cancelled")
+    return files
+
+
 def import_files(args):
     kind, files, it = None, [], iter(args)
     for a in it:
@@ -975,17 +1025,7 @@ def import_files(args):
             files.append(Path(os.path.expanduser(a)))
     picked_here = not files
     if picked_here:
-        start = home() / "Dropbox/Apps/Voice Memos"
-        r = subprocess.run(
-            ["zenity", "--file-selection", "--multiple", "--separator=|",
-             "--title", "Import audio files as meetings",
-             f"--filename={start if start.is_dir() else home()}/",
-             "--file-filter", "Audio and video | " + " ".join(f"*.{e} *.{e.upper()}" for e in AUDIO),
-             "--file-filter", "All files | *"],
-            capture_output=True, text=True)
-        files = [Path(f) for f in r.stdout.strip().split("|") if f] if r.returncode == 0 else []
-        if not files:
-            raise Failure("Cancelled")
+        files = pick_audio_files()
     if kind is None:
         kind = choose_type("meeting", f"What are these {len(files)} recordings?") \
             if picked_here else "meeting"

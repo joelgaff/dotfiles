@@ -46,11 +46,21 @@ FAKE_NOTIFY = """#!/bin/bash
 echo "$*" >> "$FAKE_LOG/notified"
 """
 # The Omarchy picker: options on stdin, prints $FAKE_MENU, or exits 1 (Escape).
+# The second call answers $FAKE_MENU_2 when set, and so on.
 FAKE_MENU_SELECT = """#!/bin/bash
+n=$(( $(cat "$FAKE_LOG/menu-count" 2>/dev/null || echo 0) + 1 )); echo $n > "$FAKE_LOG/menu-count"
 printf '%s\\n' "$*" >> "$FAKE_LOG/menu-args"
 cat > "$FAKE_LOG/menu-options"
-[ -n "${FAKE_MENU+x}" ] || exit 1
-printf '%s' "$FAKE_MENU"
+cat "$FAKE_LOG/menu-options" >> "$FAKE_LOG/menu-options-all"
+var=FAKE_MENU; [ $n -gt 1 ] && [ -n "$(eval echo \\${FAKE_MENU_$n+x})" ] && var=FAKE_MENU_$n
+[ -n "$(eval echo \\${$var+x})" ] || exit 1
+eval printf '%s' "\\"\\$$var\\""
+"""
+# Omarchy's text prompt: prints $FAKE_INPUT, or exits 1 (Escape) when it is unset.
+FAKE_MENU_INPUT = """#!/bin/bash
+printf '%s\\n' "$*" >> "$FAKE_LOG/input-args"
+[ -n "${FAKE_INPUT+x}" ] || exit 1
+printf '%s' "$FAKE_INPUT"
 """
 FAKE_WL_COPY = """#!/bin/bash
 cat > "$FAKE_LOG/clipboard"
@@ -96,7 +106,8 @@ class Base(unittest.TestCase):
         for name, body in [("omarchy-meeting-recorder", FAKE_RECORDER),
                            ("wl-copy", FAKE_WL_COPY), ("zenity", FAKE_ZENITY),
                            ("ffprobe", FAKE_FFPROBE), ("ffmpeg", FAKE_FFMPEG),
-                           ("notify-send", FAKE_NOTIFY), ("omarchy-menu-select", FAKE_MENU_SELECT)]:
+                           ("notify-send", FAKE_NOTIFY), ("omarchy-menu-select", FAKE_MENU_SELECT),
+                           ("omarchy-menu-input", FAKE_MENU_INPUT)]:
             (self.bin / name).write_text(body)
             (self.bin / name).chmod(0o755)
 
@@ -351,11 +362,21 @@ class FindsTheVault(Base):
         other = self.tmp / "Other"
         other.mkdir()
         self.obsidian_json(self.vault, other)
-        r = self.run_script("set-vault", FAKE_ZENITY=str(other), OBSIDIAN_VAULT=None)
+        r = self.run_script("set-vault", FAKE_MENU=str(other), OBSIDIAN_VAULT=None)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self.saved().read_text().strip(), str(other))
-        self.assertIn(str(self.vault), (self.log / "zenity-args").read_text())
+        self.assertIn(str(self.vault), (self.log / "menu-options").read_text())
         self.assertIn("Other", self.last_line(r.stdout))
+        self.assertFalse((self.log / "zenity-args").exists())
+
+    def test_set_vault_to_a_folder_obsidian_does_not_list(self):
+        other = self.tmp / "Elsewhere"
+        other.mkdir()
+        self.obsidian_json(self.vault)
+        r = self.run_script("set-vault", FAKE_MENU="Another folder…", FAKE_INPUT=str(other),
+                            OBSIDIAN_VAULT=None)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.saved().read_text().strip(), str(other))
 
     def test_set_vault_cancelled(self):
         self.obsidian_json(self.vault)
@@ -393,23 +414,24 @@ class NamesSpeakers(Base):
 
     def test_confirmed_names_go_into_the_transcript_and_the_manifest(self):
         r = self.run_script("speakers", FAKE_ANSWER='{"Remote 2": "Sam Ortiz"}',
-                            FAKE_ZENITY="Remote 2 = Sam Ortiz")
+                            FAKE_MENU='["Remote 2 → Sam Ortiz"]')
         self.assertEqual(r.returncode, 0, r.stderr)
         transcript = (self.meeting / "transcript.md").read_text()
         self.assertIn("**[00:09] Sam Ortiz:** Sounds good.", transcript)
         self.assertNotIn("Remote 2", transcript)
         self.assertEqual(self.manifest()["speakers"], ["Maya Lee", "Joel", "Sam Ortiz"])
-        self.assertIn("Remote 2 = Sam Ortiz", (self.log / "zenity-shown").read_text())
+        self.assertIn("Remote 2 → Sam Ortiz", (self.log / "menu-options").read_text())
+        args = (self.log / "menu-args").read_text()
+        self.assertIn("--multiple", args)
+        self.assertIn("--selected Remote 2 → Sam Ortiz", args)
         self.assertIn("Sam Ortiz", self.last_line(r.stdout))
+        self.assertFalse((self.log / "zenity-args").exists())
 
-    def test_your_edit_in_the_dialog_wins(self):
-        self.run_script("speakers", FAKE_ANSWER='{"Remote 2": "Sam Ortiz"}',
-                        FAKE_ZENITY="Remote 2 = Samantha Ortiz")
-        self.assertIn("**[00:09] Samantha Ortiz:**", (self.meeting / "transcript.md").read_text())
-
-    def test_a_line_left_empty_keeps_the_label(self):
-        self.run_script("speakers", FAKE_ANSWER='{"Remote 2": "Sam Ortiz"}', FAKE_ZENITY="Remote 2 =")
+    def test_an_unticked_name_keeps_the_label(self):
+        r = self.run_script("speakers", FAKE_ANSWER='{"Remote 2": "Sam Ortiz"}', FAKE_MENU="[]")
+        self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("**[00:09] Remote 2:**", (self.meeting / "transcript.md").read_text())
+        self.assertIn("No names changed", self.last_line(r.stdout))
 
     def test_cancel_changes_nothing(self):
         r = self.run_script("speakers", FAKE_ANSWER='{"Remote 2": "Sam Ortiz"}')
@@ -419,16 +441,16 @@ class NamesSpeakers(Base):
 
     def test_an_answer_in_a_code_block_and_unknown_labels(self):
         answer = '```json\n{"Remote 2": "Sam Ortiz", "Maya Lee": "Someone", "Speaker 9": "X"}\n```'
-        self.run_script("speakers", FAKE_ANSWER=answer, FAKE_ZENITY="Remote 2 = Sam Ortiz")
-        shown = (self.log / "zenity-shown").read_text()
-        self.assertIn("Remote 2 = Sam Ortiz", shown)
-        self.assertNotIn("Maya Lee =", shown)
+        self.run_script("speakers", FAKE_ANSWER=answer, FAKE_MENU='["Remote 2 → Sam Ortiz"]')
+        shown = (self.log / "menu-options").read_text()
+        self.assertIn("Remote 2 → Sam Ortiz", shown)
+        self.assertNotIn("Maya Lee →", shown)
         self.assertNotIn("Speaker 9", shown)
 
     def test_when_claude_cannot_tell_there_is_no_dialog(self):
-        r = self.run_script("speakers", FAKE_ANSWER="{}", FAKE_ZENITY="Remote 2 = X")
+        r = self.run_script("speakers", FAKE_ANSWER="{}", FAKE_MENU='["x"]')
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertFalse((self.log / "zenity-args").exists())
+        self.assertFalse((self.log / "menu-args").exists())
         self.assertIn("Remote 2", self.last_line(r.stdout))
 
     def test_everyone_named_already_does_not_ask_claude(self):
@@ -448,7 +470,7 @@ class NamesSpeakers(Base):
     def test_the_vault_note_follows_the_rename(self):
         self.run_script("action-items", FAKE_ANSWER="x")
         self.run_script("speakers", FAKE_ANSWER='{"Remote 2": "Sam Ortiz"}',
-                        FAKE_ZENITY="Remote 2 = Sam Ortiz")
+                        FAKE_MENU='["Remote 2 → Sam Ortiz"]')
         text = self.the_note().read_text()
         self.assertIn("**[00:09] Sam Ortiz:**", text)
         self.assertIn('"[[Sam Ortiz]]"', text)
@@ -456,35 +478,38 @@ class NamesSpeakers(Base):
 
 class AsksAnything(Base):
     def test_your_question_goes_to_claude_and_the_answer_into_the_note(self):
-        r = self.run_script("ask", FAKE_ZENITY="What did Maya want?", FAKE_ANSWER="The invoice.")
+        r = self.run_script("ask", FAKE_INPUT="What did Maya want?", FAKE_ANSWER="The invoice.")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("What did Maya want?", (self.log / "prompt").read_text())
         text = self.the_note().read_text()
         self.assertIn("## Ask: What did Maya want?", text)
         self.assertIn("The invoice.", text)
         self.assertLess(text.index("The invoice."), text.index("## Transcript"))
+        self.assertFalse((self.log / "menu-args").exists())  # nothing asked before: straight to typing
+        self.assertFalse((self.log / "zenity-args").exists())
 
     def test_the_same_question_replaces_a_new_one_adds(self):
-        self.run_script("ask", FAKE_ZENITY="Q one", FAKE_ANSWER="A1")
-        self.run_script("ask", FAKE_ZENITY="Q two", FAKE_ANSWER="A2")
-        self.run_script("ask", FAKE_ZENITY="Q one", FAKE_ANSWER="A1 again")
+        self.run_script("ask", FAKE_INPUT="Q one", FAKE_ANSWER="A1")
+        self.run_script("ask", FAKE_MENU="New question…", FAKE_INPUT="Q two", FAKE_ANSWER="A2")
+        self.run_script("ask", FAKE_MENU="Q one", FAKE_ANSWER="A1 again")  # picked from the list
         text = self.the_note().read_text()
         self.assertEqual(text.count("## Ask: Q one"), 1)
         self.assertIn("A1 again", text)
         self.assertNotIn("A1\n", text)
         self.assertIn("A2", text)
 
-    def test_recent_questions_are_offered(self):
-        self.run_script("ask", FAKE_ZENITY="Earlier question", FAKE_ANSWER="x")
-        self.run_script("ask", FAKE_ZENITY="Later", FAKE_ANSWER="x")
-        last_dialog = (self.log / "zenity-args").read_text().strip().splitlines()[-1]
-        self.assertIn("Earlier question", last_dialog)
+    def test_recent_questions_are_offered_newest_first(self):
+        self.run_script("ask", FAKE_INPUT="Earlier question", FAKE_ANSWER="x")
+        self.run_script("ask", FAKE_MENU="New question…", FAKE_INPUT="Later", FAKE_ANSWER="x")
+        self.run_script("ask", FAKE_ANSWER="x")  # cancelled at the list
+        offered = (self.log / "menu-options").read_text().splitlines()
+        self.assertEqual(offered[:3], ["New question…", "Later", "Earlier question"])
 
     def test_cancel_or_empty_asks_nothing(self):
-        for zenity in (None, ""):
+        for typed in (None, "", "   "):
             env = {"FAKE_ANSWER": "x"}
-            if zenity is not None:
-                env["FAKE_ZENITY"] = zenity
+            if typed is not None:
+                env["FAKE_INPUT"] = typed
             r = self.run_script("ask", **env)
             self.assertNotEqual(r.returncode, 0)
             self.assertFalse((self.log / "prompt").exists())
@@ -573,7 +598,7 @@ class RecordingTypes(Base):
 
     def test_set_type_then_notes_are_written_for_that_type(self):
         self.run_script("notes", FAKE_ANSWER="MEETING NOTES")
-        r = self.run_script("type", FAKE_ZENITY="Family conversation")
+        r = self.run_script("type", FAKE_MENU="Family conversation")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(json.loads(self.type_file().read_text())["type"], "family")
         self.assertIn("Family conversation", self.last_line(r.stdout))
@@ -586,13 +611,14 @@ class RecordingTypes(Base):
         self.assertIn("FAMILY NOTES", text)
         self.assertNotIn("MEETING NOTES", text)
 
-    def test_the_type_dialog_marks_the_current_type(self):
+    def test_the_type_menu_marks_the_current_type(self):
         self.type_file().write_text('{"type": "voice-note"}')
-        self.run_script("type", FAKE_ZENITY="Meeting")
-        args = (self.log / "zenity-args").read_text()
-        self.assertIn("TRUE Personal voice note", args)
-        self.assertIn("FALSE Meeting", args)
+        self.run_script("type", FAKE_MENU="Meeting")
+        self.assertIn("--selected Personal voice note", (self.log / "menu-args").read_text())
+        self.assertEqual((self.log / "menu-options").read_text().splitlines(),
+                         ["Meeting", "Family conversation", "Personal voice note"])
         self.assertEqual(json.loads(self.type_file().read_text())["type"], "meeting")
+        self.assertFalse((self.log / "zenity-args").exists())
 
     def test_cancel_keeps_the_type(self):
         r = self.run_script("type")
@@ -667,14 +693,26 @@ class Imports(Base):
         self.run_script("import", str(self.memo()))
         self.assertNotIn("Ctrl+F", (self.log / "notified").read_text())
 
-    def test_without_files_it_asks_for_them_and_the_type(self):
-        a, b = self.memo("a.m4a"), self.memo("b.m4a")
-        # One fake answers both dialogs: the picker reads it as files, the type dialog fails to match
-        # it and falls back to Meeting.
-        r = self.run_script("import", FAKE_ZENITY=f"{a}|{b}")
+    def test_without_files_it_offers_recent_audio_and_asks_the_type(self):
+        downloads = self.home / "Downloads"
+        downloads.mkdir()
+        for name in ("a.m4a", "b.mp3", "notes.txt"):
+            (downloads / name).write_text("x")
+        meetings = self.home / "Documents/Meetings/202601010000 Old"
+        meetings.mkdir(parents=True)
+        (meetings / "audio.ogg").write_text("x")  # a meeting's own audio is not offered
+        r = self.run_script("import", FAKE_MENU='["a.m4a\\tDownloads", "b.mp3\\tDownloads"]',
+                            FAKE_MENU_2="Family conversation")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(len(self.meetings()), 2)
-        self.assertIn("--multiple", (self.log / "zenity-args").read_text())
+        made = [m for m in self.meetings() if not m.name.endswith(" Old")]
+        self.assertEqual(len(made), 2)
+        self.assertEqual(json.loads((made[0] / ".meeting-analyze.json").read_text())["type"], "family")
+        offered = (self.log / "menu-options-all").read_text()
+        self.assertIn("a.m4a\tDownloads", offered)
+        self.assertNotIn("notes.txt", offered)
+        self.assertNotIn("audio.ogg", offered)
+        self.assertIn("--multiple", (self.log / "menu-args").read_text().splitlines()[0])
+        self.assertFalse((self.log / "zenity-args").exists())
 
     def test_picker_cancelled_imports_nothing(self):
         r = self.run_script("import")
