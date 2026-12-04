@@ -29,6 +29,7 @@ case "$1" in
     echo "$2" >> "$FAKE_LOG/transcribed"
     case "$2" in *broken*) echo "no speech" >&2; exit 1 ;; esac
     printf '# Transcript\\n\\n- **Date:** 2030-01-01 00:00\\n- **Duration:** 01:05\\n- **Language:** English\\n\\n## Transcript\\n\\n**[00:00] Speaker 1:** Hello there.\\n\\n**[00:04] Speaker 2:** Hi Grandma.\\n\\n**[00:09] Speaker 1:** How was school?\\n\\n' ;;
+  watch) [ -n "${FAKE_WATCH:-}" ] && printf '%s\\n' "$FAKE_WATCH"; sleep 0.1 ;;
   *) echo "open $*" >> "$FAKE_LOG/opened" ;;
 esac
 """
@@ -686,64 +687,100 @@ class Imports(Base):
         self.assertEqual(json.loads((m / ".meeting-analyze.json").read_text())["type"], "meeting")
 
 
-class Previews(Base):
+class ThePanel(Base):
+    """Analyses show in the recorder's side panel (notes.md), no dialog needed."""
+
     def notes_md(self):
         return self.meeting / "notes.md"
 
-    def test_no_note_yet(self):
-        r = self.run_script("preview", FAKE_ZENITY="Action items")
-        self.assertNotEqual(r.returncode, 0)
-        self.assertIn("no note", self.last_line(r.stderr).lower())
+    def on_screen(self):
+        return json.dumps({"state": "done", "folder": str(self.meeting)})
 
-    def test_a_section_shows_beside_the_transcript(self):
-        self.run_script("action-items", FAKE_ANSWER="- [ ] send the invoice")
-        self.run_script("notes", FAKE_ANSWER="Some notes")
-        r = self.run_script("preview", FAKE_ZENITY="Action items")
+    def opened(self):
+        f = self.log / "opened"
+        return f.read_text() if f.exists() else ""
+
+    def test_an_analysis_shows_beside_the_transcript_when_the_meeting_is_on_screen(self):
+        r = self.run_script("action-items", FAKE_ANSWER="- [ ] send the invoice",
+                            FAKE_WATCH=self.on_screen())
         self.assertEqual(r.returncode, 0, r.stderr)
         shown = self.notes_md().read_text()
-        self.assertIn("send the invoice", shown)
-        self.assertNotIn("Some notes", shown)
-        offered = (self.log / "zenity-args").read_text()
-        self.assertIn("Meeting notes", offered)
-        self.assertNotIn("Transcript", offered)
-        self.assertIn(f"open {self.meeting}", (self.log / "opened").read_text())
+        self.assertIn("ACTION ITEMS", shown)
+        self.assertIn("☐ send the invoice", shown)
+        self.assertIn(f"open {self.meeting}", self.opened())
+        self.assertFalse((self.log / "zenity-args").exists())
+        self.assertIn("obsidian://", self.last_line(r.stdout))
 
-    def test_your_own_meeting_notes_stay_below_the_preview(self):
+    def test_another_meeting_on_screen_is_left_alone(self):
+        other = json.dumps({"state": "done", "folder": "/elsewhere/202601010000 Other"})
+        self.run_script("action-items", FAKE_ANSWER="- [ ] x", FAKE_WATCH=other)
+        self.assertEqual(self.opened(), "")
+        self.assertIn("☐ x", self.notes_md().read_text())  # there next time it opens
+        self.run_script("takeaways", FAKE_ANSWER="y")       # nothing on screen at all
+        self.assertEqual(self.opened(), "")
+
+    def test_every_analysis_is_one_paragraph_in_note_order(self):
+        (self.prompts / "takeaways.md").write_text("# Key takeaways\n\nTakeaways.\n")
+        answer = "### Joel\n\n- [ ] **Send** the invoice\n\n- [x] Done thing"
+        self.run_script("action-items", FAKE_ANSWER=answer)
+        self.run_script("notes", FAKE_ANSWER="Some notes\n\nMore notes")
+        self.run_script("takeaways", FAKE_ANSWER="**Bold** point")
+        shown = self.notes_md().read_text()
+        paragraphs = [p for p in shown.split("\n\n") if p.strip()]
+        body = [p for p in paragraphs if not p.startswith("────")]
+        self.assertEqual([p.splitlines()[0] for p in body][:3],
+                         ["MEETING NOTES", "ACTION ITEMS", "KEY TAKEAWAYS"])
+        self.assertNotIn("#", shown)
+        self.assertNotIn("**", shown)
+        self.assertIn("☐ Send the invoice", shown)
+        self.assertIn("☑ Done thing", shown)
+        self.assertNotIn("TRANSCRIPT", shown)
+        self.assertNotIn("CHAPTERS", shown)
+
+    def test_a_rerun_replaces_its_part_and_your_notes_stay_below(self):
         self.notes_md().write_text("Agenda: invoices\n")
         self.run_script("action-items", FAKE_ANSWER="- [ ] first")
-        self.run_script("preview", FAKE_ZENITY="Action items")
         self.run_script("action-items", FAKE_ANSWER="- [ ] second")
-        self.run_script("preview", FAKE_ZENITY="Action items")
         shown = self.notes_md().read_text()
-        self.assertTrue(shown.rstrip().endswith("Agenda: invoices"))
+        self.assertTrue(shown.rstrip().endswith("Agenda: invoices"), shown)
+        self.assertEqual(shown.count("Agenda: invoices"), 1)
         self.assertIn("second", shown)
         self.assertNotIn("first", shown)
+        self.assertEqual(shown.count("ACTION ITEMS"), 1)
 
-    def test_the_preview_is_one_plain_paragraph(self):
-        answer = "### Joel\n\n- [ ] **Send** the invoice\n\n- [x] Done thing\n\n**Bold** line"
-        self.run_script("action-items", FAKE_ANSWER=answer)
-        self.run_script("preview", FAKE_ZENITY="Action items")
-        preview = self.notes_md().read_text().strip()
-        self.assertNotIn("\n\n", preview)  # the panel dims every paragraph but one
-        self.assertNotIn("#", preview)
-        self.assertNotIn("**", preview)
-        self.assertIn("ACTION ITEMS", preview)
-        self.assertIn("☐ Send the invoice", preview)
-        self.assertIn("☑ Done thing", preview)
-
-    def test_hide_the_preview(self):
+    def test_what_you_type_below_the_analyses_is_kept(self):
         self.run_script("action-items", FAKE_ANSWER="- [ ] x")
-        self.run_script("preview", FAKE_ZENITY="Action items")
-        r = self.run_script("preview", FAKE_ZENITY="Hide the preview")
+        self.notes_md().write_text(self.notes_md().read_text() + "Call Maya back\n")
+        self.run_script("action-items", FAKE_ANSWER="- [ ] y")
+        shown = self.notes_md().read_text()
+        self.assertTrue(shown.rstrip().endswith("Call Maya back"), shown)
+        self.assertIn("☐ y", shown)
+
+    def test_the_old_single_section_preview_is_replaced_keeping_your_notes(self):
+        self.notes_md().write_text("──────── Preview from Obsidian ────────\nOLD\n\nAgenda: invoices\n")
+        self.run_script("action-items", FAKE_ANSWER="- [ ] new")
+        shown = self.notes_md().read_text()
+        self.assertNotIn("OLD", shown)
+        self.assertNotIn("Preview from Obsidian", shown)
+        self.assertTrue(shown.rstrip().endswith("Agenda: invoices"), shown)
+
+    def test_show_analyses_here_for_a_meeting_opened_later(self):
+        r = self.run_script("preview")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("no analyses", self.last_line(r.stderr).lower())
+        self.run_script("action-items", FAKE_ANSWER="- [ ] x")
+        self.notes_md().unlink()
+        r = self.run_script("preview")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertFalse(self.notes_md().exists())
+        self.assertIn("☐ x", self.notes_md().read_text())
+        self.assertIn(f"open {self.meeting}", self.opened())  # asked for: always shown
+        self.assertFalse((self.log / "zenity-args").exists())
 
-    def test_hide_keeps_your_notes(self):
-        self.notes_md().write_text("Agenda: invoices\n")
+    def test_highlights_stay_on_the_left_not_in_the_panel(self):
+        (self.meeting / "transcript.md").write_text(TRANSCRIPT.replace(
+            "## Transcript", "## Highlights\n\n- [00:03] Maya Lee: Joel, can you\n\n## Transcript"))
         self.run_script("action-items", FAKE_ANSWER="- [ ] x")
-        self.run_script("preview", FAKE_ZENITY="Action items")
-        self.run_script("preview", FAKE_ZENITY="Hide the preview")
-        self.assertEqual(self.notes_md().read_text(), "Agenda: invoices\n")
+        self.assertNotIn("HIGHLIGHTS", self.notes_md().read_text())
 
 
 class PastRecordings(Base):

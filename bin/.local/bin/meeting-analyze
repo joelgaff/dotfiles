@@ -14,8 +14,9 @@ Actions for Omarchy Meeting Recorder, in
 
 Commands: <kind> (any prompts/<kind>.md), ask (a question of your own, typed
 in a dialog), speakers (names the unnamed speakers, after you confirm them),
-preview (shows a section of the note in the recorder, beside the
-transcript), recordings (pick any past recording, here or in the archive,
+preview (shows the note's analyses in the recorder's side panel, beside
+the transcript; every analysis also does this by itself while its meeting is
+on screen), recordings (pick any past recording, here or in the archive,
 and open it in the recorder), type (meeting, family conversation or personal voice note: picks
 prompts/<kind>.<type>.md when there is one), import [--type T] [files]
 (makes meetings of audio files, in the background when picked in a dialog),
@@ -62,6 +63,7 @@ import os
 import shutil
 import time
 import re
+import select
 import shlex
 import subprocess
 import sys
@@ -82,7 +84,11 @@ HISTORY_SIZE = 10
 # Recording types: they change which prompt writes the notes, nothing else.
 TYPES = {"meeting": "Meeting", "family": "Family conversation", "voice-note": "Personal voice note"}
 TYPE_FILE = ".meeting-analyze.json"
-PREVIEW_MARK = "──────── Preview from Obsidian ────────"
+# notes.md, the recorder's side panel: the analyses from the Obsidian note
+# between these two lines, one paragraph each, and your own notes below.
+SHOWN_MARK = "──────── From your Obsidian note ────────"
+YOURS_MARK = "──────── Your notes ────────"
+PREVIEW_MARK = "──────── Preview from Obsidian ────────"  # the older one-section layout
 AUDIO = ["m4a", "mp3", "wav", "flac", "ogg", "opus", "aac", "mp4", "mov", "webm", "mkv"]
 LANGUAGE_CODES = {"English": "en", "Dutch": "nl", "German": "de", "French": "fr",
                   "Spanish": "es", "Italian": "it", "Portuguese": "pt"}
@@ -339,8 +345,10 @@ def write_atomically(path, text):
     os.replace(tmp, path)
 
 
-def file_in_vault(vault, meeting, sections):
-    """sections: [(kind, heading, body)]. Returns the note's path."""
+def file_in_vault(vault, meeting, sections, show=True):
+    """sections: [(kind, heading, body)]. Returns the note's path. With show
+    the analyses go into the recorder's side panel too; without, only when
+    they are there already."""
     folder = vault / NOTES_FOLDER
     note = find_note(folder, meeting)
     if note is None:
@@ -361,6 +369,8 @@ def file_in_vault(vault, meeting, sections):
     text = put_section(text, "transcript", "Transcript", meeting.part("Transcript") or meeting.transcript)
     text = set_people(text, meeting.people)
     write_atomically(note, text)
+    if update_panel(meeting, text, show) and on_screen(meeting.dir):
+        reopen(meeting.dir)
     return note
 
 
@@ -731,63 +741,80 @@ def name_speakers():
     meeting.transcript = transcript
     meeting.speakers = [renames.get(s, s) for s in meeting.speakers]
     if vault is not None and find_note(vault / NOTES_FOLDER, meeting):
-        file_in_vault(vault, meeting, [])
+        file_in_vault(vault, meeting, [], show=False)
     print("Named " + ", ".join(f"{k} as {v}" for k, v in renames.items()))
 
 
 # --- preview in the recorder --------------------------------------------------------
 
 def note_sections(text):
+    """The analyses in a note, in order, as (kind, heading, block)."""
     return [(m.group(1), m.group(2).strip(), m.group(0))
             for m in re.finditer(r"<!-- claude:([\w-]+) -->\n## ([^\n]+)\n(?:.*?)<!-- /claude:\1 -->",
                                  text, re.S)
-            if m.group(1) not in ("chapters", "transcript", "next-meeting")]
+            if m.group(1) not in ("highlights", "chapters", "transcript", "next-meeting")]
+
+
+def update_panel(meeting, note_text, show):
+    """Puts the note's analyses in notes.md, the recorder's side panel, above
+    your own notes: one paragraph each, so the panel's arrows step through
+    them. Without show only when they are there already. True when written."""
+    notes_md = meeting.dir / "notes.md"
+    current = notes_md.read_text() if notes_md.exists() else ""
+    mine, shown = your_notes(current)
+    sections = note_sections(note_text)
+    if not sections or not (show or shown):
+        return False
+    body = "\n\n".join(plain(re.sub(r"^<!-- /?claude:[\w-]+ -->\n?", "", block, flags=re.M))
+                        for _, _, block in sections)
+    write_atomically(notes_md, f"{SHOWN_MARK}\n\n{body}\n\n{YOURS_MARK}\n"
+                     + (f"{mine}\n" if mine else ""))
+    return True
+
+
+def on_screen(folder):
+    """Whether the recorder is showing this meeting's done page right now."""
+    try:
+        p = subprocess.Popen(["omarchy-meeting-recorder", "watch"], stdout=subprocess.PIPE,
+                             stderr=subprocess.DEVNULL, text=True, start_new_session=True)
+    except OSError:
+        return False
+    try:
+        ready, _, _ = select.select([p.stdout], [], [], 3)
+        line = p.stdout.readline() if ready else ""
+    finally:
+        p.kill()
+        p.wait()
+    try:
+        state = json.loads(line)
+    except ValueError:
+        return False
+    return (state.get("state") == "done" and bool(state.get("folder"))
+            and Path(state["folder"]).resolve() == Path(folder).resolve())
 
 
 def preview():
+    """Show analyses here: the note's analyses in the side panel, for a
+    meeting opened later."""
     meeting = Meeting()
     vault = find_vault()
     note = find_note(vault / NOTES_FOLDER, meeting)
-    if note is None:
-        raise Failure("No note for this meeting yet: run an analysis first")
-    sections = note_sections(note.read_text())
-    notes_md = meeting.dir / "notes.md"
-    current = notes_md.read_text() if notes_md.exists() else ""
-    mine, sep = your_notes(current)
-    hide = "Hide the preview"
-    rows = [h for _, h, _ in sections] + ([hide] if sep else [])
-    if not rows:
-        raise Failure("The note has no sections to preview yet")
-    picked = subprocess.run(
-        ["zenity", "--list", "--title", f"Preview: {meeting.title}", "--text",
-         "Shown in the side panel, from your Obsidian note", "--column", "Section",
-         "--hide-header", "--width", "420", "--height", "360", *rows],
-        capture_output=True, text=True)
-    choice = picked.stdout.strip()
-    if picked.returncode != 0 or not choice:
-        raise Failure("Cancelled")
-    if choice == hide:
-        if mine:
-            write_atomically(notes_md, mine + "\n")
-        elif notes_md.exists():
-            notes_md.unlink()
-        message = "Preview hidden"
-    else:
-        block = next(b for _, h, b in sections if h == choice)
-        body = re.sub(r"^<!-- /?claude:[\w-]+ -->\n?", "", block, flags=re.M).strip()
-        # First, so the cursor (and the panel's light) starts on it.
-        write_atomically(notes_md, f"{PREVIEW_MARK}\n{plain(body)}\n" + (f"\n{mine}\n" if mine else ""))
-        message = f"Showing {choice} beside the transcript"
+    if note is None or not update_panel(meeting, note.read_text(), show=True):
+        raise Failure("No analyses for this meeting yet: pick one from Actions first")
     reopen(meeting.dir)
-    print(message)
+    print("Showing the analyses beside the transcript")
 
 
 def your_notes(text):
-    """The meeting notes in notes.md without our preview, and whether there was one."""
+    """Your own notes in notes.md, without the analyses shown above them, and
+    whether there were any shown."""
+    if text.startswith(SHOWN_MARK):
+        _, sep, rest = text.partition(YOURS_MARK)
+        return (rest.strip() if sep else ""), True
     if text.startswith(PREVIEW_MARK):
-        _, _, rest = text.partition("\n\n")  # the preview is one paragraph
+        _, _, rest = text.partition("\n\n")  # the older preview was one paragraph
         return rest.strip(), True
-    if PREVIEW_MARK in text:  # older layout: the preview below the notes
+    if PREVIEW_MARK in text:  # older still: the preview below the notes
         return text.split(PREVIEW_MARK, 1)[0].rstrip(), True
     return text.rstrip(), False
 

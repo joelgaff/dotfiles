@@ -50,7 +50,7 @@ name = "Name speakers (Claude)"
 command = "~/.local/bin/meeting-analyze speakers"
 
 [[action]]
-name = "Preview a section here…"
+name = "Show analyses here"
 command = "~/.local/bin/meeting-analyze preview"
 
 [[action]]
