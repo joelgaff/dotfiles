@@ -13,6 +13,8 @@ Usage:
                                             # build upstream main + the open PRs and
                                             # local branches of MRL_REPO not yet a PR
                                             # (default: the ones in your build)
+  meeting-recorder-local install            # put the rebuild in place (asks sudo),
+                                            # not while a meeting is being recorded
 
 Environment: MRL_REPO (default ~/Work/omarchy-meeting-recorder, with upstream as
 "origin"), MRL_UPSTREAM (owner/name, default from origin's URL), MRL_OVERRIDE
@@ -211,8 +213,40 @@ def rebuild(numbers):
     PENDING.write_text(json.dumps({"prs": open_, "base": base}))
     with_prs = ", ".join(label(n) for n in open_) or "no PRs"
     print(f"Built upstream main ({base[:7]}) with {with_prs}.")
-    print("Close the recorder, then install it with:")
-    print(f"  sudo install -m755 {BUILT} {OVERRIDE}")
+    print("Install it with: meeting-recorder-local install")
+
+
+def recorder_state():
+    """What the running recorder is doing: off, idle, recording, ..."""
+    import select
+    try:
+        p = subprocess.Popen(["omarchy-meeting-recorder", "watch"], stdout=subprocess.PIPE,
+                             stderr=subprocess.DEVNULL, text=True)
+    except OSError:
+        return "off"
+    try:
+        ready, _, _ = select.select([p.stdout], [], [], 3)
+        line = p.stdout.readline() if ready else ""
+    finally:
+        p.kill()
+        p.wait()
+    try:
+        return json.loads(line).get("state", "off")
+    except ValueError:
+        return "off"
+
+
+def install():
+    if not BUILT.exists():
+        die("nothing to install: run meeting-recorder-local rebuild first")
+    state = recorder_state()
+    if state in ("recording", "paused", "stopping", "transcribing"):
+        die(f"the recorder is {state}; install once the meeting is done")
+    if subprocess.run(["sudo", "install", "-m755", str(BUILT), str(OVERRIDE)]).returncode != 0:
+        die("sudo install failed; nothing changed")
+    status()  # takes the rebuild as what is installed now
+    print("Installed." + ("" if state == "off" else
+                          " Quit the recorder (Ctrl+Q) and open it again to use it."))
 
 
 def main(argv):
@@ -223,6 +257,8 @@ def main(argv):
         check("--notify" in argv[1:])
     elif argv[0] == "rebuild":
         rebuild(argv[1:])
+    elif argv[0] == "install":
+        install()
     else:
         die(f"unknown command {argv[0]!r}; try --help")
 

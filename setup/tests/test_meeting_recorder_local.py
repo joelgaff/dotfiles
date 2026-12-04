@@ -30,6 +30,14 @@ echo "cargo $*" >> "$FAKE_LOG/cargo"
 mkdir -p "$CARGO_TARGET_DIR/release"
 cp app.txt "$CARGO_TARGET_DIR/release/omarchy-meeting-recorder"
 """
+FAKE_SUDO = """#!/bin/bash
+echo "sudo $*" >> "$FAKE_LOG/sudo"
+"$@"
+"""
+FAKE_WATCH_RECORDER = """#!/bin/bash
+off='{"state":"off"}'
+[ "$1" = watch ] && printf '%s\\n' "${FAKE_STATE:-$off}"
+"""
 FAKE_NOTIFY = """#!/bin/bash
 echo "$*" >> "$FAKE_LOG/notified"
 """
@@ -43,7 +51,8 @@ class MeetingRecorderLocal(unittest.TestCase):
         fakes = self.tmp / "fakes"
         fakes.mkdir()
         for name, body in [("gh", FAKE_GH), ("pacman", FAKE_PACMAN),
-                           ("cargo", FAKE_CARGO), ("notify-send", FAKE_NOTIFY)]:
+                           ("cargo", FAKE_CARGO), ("notify-send", FAKE_NOTIFY),
+                           ("sudo", FAKE_SUDO), ("omarchy-meeting-recorder", FAKE_WATCH_RECORDER)]:
             p = fakes / name
             p.write_text(body)
             p.chmod(0o755)
@@ -226,7 +235,7 @@ class MeetingRecorderLocal(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         built = self.tmp / "cache/meeting-recorder-local/omarchy-meeting-recorder"
         self.assertEqual(built.read_text(), "v2\n")
-        self.assertIn(f"sudo install -m755 {built} {self.override}", r.stdout)
+        self.assertIn("meeting-recorder-local install", r.stdout)
         self.assertIn("cargo test", (self.log / "cargo").read_text())
         src = self.tmp / "cache/meeting-recorder-local/src"
         self.assertTrue((src / "notes.txt").exists(), "open PR #81 not merged in")
@@ -279,6 +288,29 @@ class MeetingRecorderLocal(unittest.TestCase):
         r = self.run_it("check", FAKE_PKG_VERSION="9.9.9-1")
         self.assertNotIn("sudo rm", r.stdout)
         self.assertIn("my-idea", r.stdout)
+
+    def test_install_puts_the_rebuild_in_place_with_sudo(self):
+        self.pr_branch(81, "notes.txt", "notes\n")
+        self.set_pr(81, "OPEN")
+        self.install_override([81], content="old\n")
+        self.run_it("rebuild")
+        r = self.run_it("install")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.override.read_text(), "v1\n")
+        self.assertIn("sudo install -m755", (self.log / "sudo").read_text())
+        self.assertIn("up to date", self.run_it("check").stdout)
+
+    def test_install_waits_while_recording_and_needs_a_rebuild(self):
+        r = self.run_it("install")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("rebuild", r.stderr)
+        self.pr_branch(81, "notes.txt", "notes\n")
+        self.set_pr(81, "OPEN")
+        self.run_it("rebuild", "81")
+        r = self.run_it("install", FAKE_STATE='{"state":"recording"}')
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("recording", r.stderr)
+        self.assertFalse((self.log / "sudo").exists())
 
     def test_rebuild_stops_on_a_conflict(self):
         self.pr_branch(81, "app.txt", "pr version\n")
