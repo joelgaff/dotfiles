@@ -74,7 +74,7 @@ NOTES_FOLDER = "voice/Omarchy Meeting Recorder"
 CONTEXT_FOLDER = "Z/meeting-recorder"
 SET_VAULT = "Set Obsidian vault for this machine"
 # Where each section goes in the note; anything unknown goes before chapters.
-ORDER = ["since-last-time", "marks", "notes", "action-items", "takeaways", "custom",
+ORDER = ["since-last-time", "highlights", "notes", "action-items", "takeaways", "custom",
          "follow-up-email", "next-meeting", "chapters", "transcript"]
 # Prompts that are not analyses of their own.
 SPECIAL = {"ask", "speakers", "since-last-time"}
@@ -242,15 +242,15 @@ def ask(prompt, meeting):
 def build_prompt(instructions, meeting, vault):
     speakers = ", ".join(meeting.speakers) or "unknown"
     context = vault_context(vault)
-    marks = meeting.part("Marks")
+    highlights = meeting.part("Highlights")
     return "\n\n".join(p for p in [
         instructions.strip(),
         context and f"# Background\n\n{context}",
         f'# The meeting\n\n"{meeting.title}", {meeting.date}, {meeting.minutes} minutes.\n'
         f"Speakers: {speakers}.",
-        marks and "# Marked moments\n\nI marked these moments while recording, so they matter "
-                  "to me. Make sure your answer covers them where they fit, and say why they "
-                  f"mattered when the transcript shows it.\n\n{marks}",
+        highlights and "# Highlights\n\nI highlighted these moments while recording, so they "
+                       "matter to me. Make sure your answer covers them where they fit, and say "
+                       f"why they mattered when the transcript shows it.\n\n{highlights}",
         "The transcript follows on stdin. Answer in Markdown only, with no preamble and no "
         "title. Use ### for any headings: the answer goes under a ## heading of its own.",
     ] if p)
@@ -352,9 +352,9 @@ def file_in_vault(vault, meeting, sections):
         text = note.read_text()
     for kind, heading, body in sections:
         text = put_section(text, kind, heading, body)
-    marks = meeting.part("Marks")
-    if marks:
-        text = put_section(text, "marks", "Marked moments", marks)
+    highlights = meeting.part("Highlights")
+    if highlights:
+        text = put_section(text, "highlights", "Highlights", highlights)
     chapters = meeting.part("Chapters")
     if chapters:
         text = put_section(text, "chapters", "Chapters", chapters)
@@ -588,7 +588,7 @@ def previous_note(vault, meeting):
     return best[1] if best else None
 
 
-def claude_sections(text, skip=("marks", "chapters", "transcript", "since-last-time", "next-meeting")):
+def claude_sections(text, skip=("highlights", "chapters", "transcript", "since-last-time", "next-meeting")):
     out = []
     for m in re.finditer(r"<!-- claude:([\w-]+) -->\n(.*?)\n<!-- /claude:\1 -->", text, re.S):
         if m.group(1) not in skip:

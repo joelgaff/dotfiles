@@ -258,35 +258,35 @@ class UpdatesTheNote(Base):
         self.assertNotIn("Remote 2", text)
         self.assertIn('  - "[[Sam Ortiz]]"', text)
 
-    def with_marks(self):
-        marked = TRANSCRIPT.replace("## Transcript", "## Marks\n\n"
+    def with_highlights(self):
+        highlighted = TRANSCRIPT.replace("## Transcript", "## Highlights\n\n"
                                     "- [00:03] Maya Lee: Joel, can you send the invoice by Friday?\n\n"
                                     "## Transcript")
-        (self.meeting / "transcript.md").write_text(marked)
+        (self.meeting / "transcript.md").write_text(highlighted)
 
-    def test_marked_moments_go_into_the_note_near_the_top(self):
-        self.with_marks()
+    def test_highlights_go_into_the_note_near_the_top(self):
+        self.with_highlights()
         r = self.run_script("action-items", FAKE_ANSWER="- [ ] send the invoice")
         self.assertEqual(r.returncode, 0, r.stderr)
         text = self.the_note().read_text()
-        self.assertIn("## Marked moments\n\n- [00:03] Maya Lee: Joel, can you send the invoice by Friday?",
+        self.assertIn("## Highlights\n\n- [00:03] Maya Lee: Joel, can you send the invoice by Friday?",
                       text)
-        self.assertLess(text.index("## Marked moments"), text.index("## Action items"))
-        self.assertEqual(text.count("## Marked moments"), 1)
+        self.assertLess(text.index("## Highlights"), text.index("## Action items"))
+        self.assertEqual(text.count("## Highlights"), 1)
         self.run_script("action-items", FAKE_ANSWER="- [ ] again")
-        self.assertEqual(self.the_note().read_text().count("## Marked moments"), 1)
+        self.assertEqual(self.the_note().read_text().count("## Highlights"), 1)
 
-    def test_marked_moments_are_pointed_out_to_claude(self):
-        self.with_marks()
+    def test_highlights_are_pointed_out_to_claude(self):
+        self.with_highlights()
         self.run_script("notes", FAKE_ANSWER="Notes.")
         prompt = (self.log / "prompt").read_text()
-        self.assertIn("I marked these moments while recording", prompt)
+        self.assertIn("I highlighted these moments while recording", prompt)
         self.assertIn("- [00:03] Maya Lee: Joel, can you send", prompt)
 
-    def test_without_marks_there_is_no_section_or_mention(self):
+    def test_without_highlights_there_is_no_section_or_mention(self):
         self.run_script("notes", FAKE_ANSWER="Notes.")
-        self.assertNotIn("Marked moments", self.the_note().read_text())
-        self.assertNotIn("I marked", (self.log / "prompt").read_text())
+        self.assertNotIn("## Highlights", self.the_note().read_text())
+        self.assertNotIn("I highlighted", (self.log / "prompt").read_text())
 
     def test_a_failure_leaves_the_note_alone(self):
         self.run_script("action-items", FAKE_ANSWER="- [ ] keep me")
