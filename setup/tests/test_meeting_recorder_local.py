@@ -248,6 +248,38 @@ class MeetingRecorderLocal(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertTrue((self.tmp / "cache/meeting-recorder-local/src/other.txt").exists())
 
+    def test_rebuild_with_a_local_branch_not_yet_a_pr(self):
+        self.pr_branch(81, "notes.txt", "notes\n")
+        self.set_pr(81, "OPEN")
+        self.git("checkout", "-q", "-b", "my-idea", cwd=self.repo)
+        (self.repo / "idea.txt").write_text("idea\n")
+        self.git("add", "idea.txt", cwd=self.repo)
+        self.git("commit", "-qm", "Idea", cwd=self.repo)
+        self.git("checkout", "-q", "main", cwd=self.repo)
+        r = self.run_it("rebuild", "81", "my-idea")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        src = self.tmp / "cache/meeting-recorder-local/src"
+        self.assertTrue((src / "notes.txt").exists())
+        self.assertTrue((src / "idea.txt").exists())
+        self.assertIn("my-idea", r.stdout)
+        built = self.tmp / "cache/meeting-recorder-local/omarchy-meeting-recorder"
+        self.override.parent.mkdir(parents=True, exist_ok=True)
+        self.override.write_text(built.read_text())
+        r = self.run_it("check")
+        self.assertIn("up to date", r.stdout)
+        self.assertIn("my-idea", r.stdout)
+        build = json.loads((self.tmp / "state/meeting-recorder-local/build.json").read_text())
+        self.assertEqual(build["prs"], [81, "my-idea"])
+        # A plain rebuild keeps the branch.
+        r = self.run_it("rebuild")
+        self.assertTrue((src / "idea.txt").exists(), r.stdout + r.stderr)
+
+    def test_a_local_branch_is_never_ready_to_remove(self):
+        self.install_override(["my-idea"])
+        r = self.run_it("check", FAKE_PKG_VERSION="9.9.9-1")
+        self.assertNotIn("sudo rm", r.stdout)
+        self.assertIn("my-idea", r.stdout)
+
     def test_rebuild_stops_on_a_conflict(self):
         self.pr_branch(81, "app.txt", "pr version\n")
         self.set_pr(81, "OPEN")

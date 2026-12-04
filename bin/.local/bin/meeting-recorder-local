@@ -9,7 +9,9 @@ build can go and the package's updates take effect again.
 Usage:
   meeting-recorder-local check [--notify]   # what to do now; --notify sends a
                                             # desktop notification (once per news)
-  meeting-recorder-local rebuild [PR...]    # build upstream main + the open PRs
+  meeting-recorder-local rebuild [PR|BRANCH...]
+                                            # build upstream main + the open PRs and
+                                            # local branches of MRL_REPO not yet a PR
                                             # (default: the ones in your build)
 
 Environment: MRL_REPO (default ~/Work/omarchy-meeting-recorder, with upstream as
@@ -69,6 +71,15 @@ def pr_info(number):
     return json.loads(r.stdout)
 
 
+def label(item):
+    """#81 for a PR, the name for a local branch."""
+    return f"#{item}" if isinstance(item, int) else item
+
+
+def parse_items(args):
+    return [int(a) if str(a).isdigit() else str(a) for a in args]
+
+
 def version(text):
     return tuple(int(n) for n in re.findall(r"\d+", text))
 
@@ -111,14 +122,15 @@ def status():
                 "Run: meeting-recorder-local rebuild <PR numbers>"), True
 
     git("fetch", "-q", "--tags", "origin")
-    prs = {n: pr_info(n) for n in build["prs"]}
+    # A local branch is not upstream until it is a PR: it stays open.
+    prs = {n: pr_info(n) if isinstance(n, int) else {"state": "OPEN"} for n in build["prs"]}
     closed = [n for n, p in prs.items() if p["state"] == "CLOSED"]
     open_ = [n for n, p in prs.items() if p["state"] == "OPEN"]
     merged = {n: p["mergeCommit"]["oid"] for n, p in prs.items() if p["state"] == "MERGED"}
     rm = f"sudo rm {OVERRIDE}"
 
     if closed:
-        names = ", ".join(f"#{n}" for n in closed)
+        names = ", ".join(label(n) for n in closed)
         return (f"{names} was closed without being merged. To drop it, run: "
                 f"meeting-recorder-local rebuild {' '.join(str(n) for n in open_)}".rstrip()
                 + f" (or {rm} to go back to the package)."), True
@@ -142,7 +154,7 @@ def status():
     for sha in merged.values():
         ours.update(git("rev-list", "--no-merges", f"{sha}^1..{sha}", check=False).stdout.split())
     new = len([c for c in upstream_new if c not in ours])
-    waiting = ", ".join(f"#{n}" for n in open_)
+    waiting = ", ".join(label(n) for n in open_)
     if new:
         return (f"Upstream has {new} new change(s) your local build doesn't. "
                 "Run: meeting-recorder-local rebuild"), True
@@ -164,9 +176,9 @@ def rebuild(numbers):
     if not numbers:
         build = load(BUILD) or {}
         numbers = build.get("prs", [])
-    numbers = [int(n) for n in numbers]
+    numbers = parse_items(numbers)
     git("fetch", "-q", "--tags", "origin")
-    open_ = [n for n in numbers if pr_info(n)["state"] == "OPEN"]
+    open_ = [n for n in numbers if not isinstance(n, int) or pr_info(n)["state"] == "OPEN"]
     base = git("rev-parse", "origin/main").stdout.strip()
 
     CACHE.mkdir(parents=True, exist_ok=True)
@@ -179,11 +191,15 @@ def rebuild(numbers):
     git("checkout", "-q", "--detach", "--force", base, cwd=SRC)
     git("clean", "-qfdx", cwd=SRC)
     for n in open_:
-        git("fetch", "-q", "origin", f"pull/{n}/head", cwd=SRC)
-        r = git("merge", "-q", "--no-edit", "-m", f"Merge PR #{n}", "FETCH_HEAD", cwd=SRC, check=False)
+        if isinstance(n, int):
+            git("fetch", "-q", "origin", f"pull/{n}/head", cwd=SRC)
+            ref = "FETCH_HEAD"
+        else:
+            ref = n  # the worktree shares the repo's branches
+        r = git("merge", "-q", "--no-edit", "-m", f"Merge {label(n)}", ref, cwd=SRC, check=False)
         if r.returncode != 0:
             git("merge", "--abort", cwd=SRC, check=False)
-            die(f"PR #{n} doesn't merge cleanly on top of upstream main; nothing built.")
+            die(f"{label(n)} doesn't merge cleanly on top of upstream main; nothing built.")
 
     env = dict(os.environ, CARGO_TARGET_DIR=str(CACHE / "target"))
     if BUILT.exists():
@@ -193,7 +209,7 @@ def rebuild(numbers):
             die(f"{' '.join(step)} failed; nothing to install.")
     shutil.copy2(CACHE / "target/release/omarchy-meeting-recorder", BUILT)
     PENDING.write_text(json.dumps({"prs": open_, "base": base}))
-    with_prs = ", ".join(f"#{n}" for n in open_) or "no PRs"
+    with_prs = ", ".join(label(n) for n in open_) or "no PRs"
     print(f"Built upstream main ({base[:7]}) with {with_prs}.")
     print("Close the recorder, then install it with:")
     print(f"  sudo install -m755 {BUILT} {OVERRIDE}")
