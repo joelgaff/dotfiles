@@ -4,6 +4,7 @@ Run with ~/dotfiles/setup/tests/meeting-analyze.test.sh. Claude, the
 clipboard and dialogs are faked, so no transcript leaves the machine.
 """
 import json
+import re
 import os
 import shutil
 import subprocess
@@ -1207,6 +1208,112 @@ class Shipped(unittest.TestCase):
         timer = (units / "meeting-handoff.timer").read_text()
         self.assertIn("OnCalendar=daily", timer)
         self.assertIn("Persistent=true", timer)
+
+
+class Tags(Base):
+    def setUp(self):
+        super().setUp()
+        (self.vault / "Plants").mkdir()
+        (self.vault / "Plants/Roses.md").write_text(
+            "---\ntags:\n  - daily\n---\n#GARDEN #GARDEN/Roses planning, see #GARDEN again\n"
+            "<span style=\"color: #fff\">x</span> #E60000 and a [link](page#heading)\n"
+            "#host: localhost\n`#inline` code\n")
+        (self.vault / "Plants/Tulips.md").write_text(
+            '---\ntags: [\\"GARDEN 70.3 Roses\\", race]\n---\nNotes for #GARDEN/Tulips and #garden\n')
+
+    def note_tags(self):
+        front = self.the_note().read_text().split("\n---", 1)[0]
+        m = re.search(r"^tags:\n((?:  - .*\n?)*)", front, re.M)
+        return [t[4:].strip().strip('"') for t in m.group(1).splitlines()] if m else []
+
+    def test_the_menu_offers_the_vaults_tags_most_used_first(self):
+        self.run_script("tags", FAKE_MENU='["GARDEN/Roses"]')
+        offered = (self.log / "menu-options").read_text().splitlines()
+        self.assertEqual(offered[0], "New tag…")
+        self.assertEqual(offered[1], "GARDEN", "used most, and #garden counts as the same tag")
+        self.assertIn("GARDEN/Roses", offered)
+        self.assertIn("GARDEN/Tulips", offered)
+        self.assertIn("daily", offered)
+        self.assertIn("race", offered)
+        self.assertFalse([t for t in offered if "70.3" in t or "\\" in t or '"' in t], offered)
+        for not_a_tag in ("fff", "E60000", "heading", "garden", "host", "inline"):
+            self.assertNotIn(not_a_tag, offered)
+        self.assertIn("--multiple", (self.log / "menu-args").read_text())
+
+    def test_tagging_a_meeting_without_a_note_makes_one_without_claude(self):
+        r = self.run_script("tags", FAKE_MENU='["GARDEN/Roses", "GARDEN"]')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.note_tags(), ["meeting", "GARDEN/Roses", "GARDEN"])
+        self.assertIn("Sounds good.", self.the_note().read_text())
+        self.assertFalse((self.log / "prompt").exists())
+        self.assertTrue(self.last_line(r.stdout).startswith("obsidian://open?"))
+        self.assertIn("GARDEN/Roses", self.last_line(r.stdout))
+
+    def test_current_tags_are_ticked_and_unticking_one_removes_it(self):
+        self.run_script("tags", FAKE_MENU='["GARDEN", "GARDEN/Roses"]')
+        note = self.the_note()
+        note.write_text(note.read_text().replace("  - meeting\n", "  - meeting\n  - mine\n", 1))
+        (self.log / "menu-args").unlink()
+        self.run_script("tags", FAKE_MENU='["GARDEN"]')
+        args = (self.log / "menu-args").read_text()
+        self.assertIn("--selected GARDEN ", args + " ")
+        self.assertIn("--selected GARDEN/Roses", args)
+        self.assertEqual(self.note_tags(), ["meeting", "mine", "GARDEN"],
+                         "a tag you added in Obsidian stays")
+
+    def test_a_new_tag_is_typed(self):
+        r = self.run_script("tags", FAKE_MENU='["New tag…", "GARDEN"]', FAKE_INPUT="#Race day, podcast")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.note_tags(), ["meeting", "GARDEN", "Race-day", "podcast"])
+
+    def test_cancel_changes_nothing(self):
+        r = self.run_script("tags")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertFalse(self.notes_dir().exists())
+        self.assertFalse((self.meeting / ".meeting-analyze.json").exists())
+
+    def test_tags_stay_through_analyses_and_a_type_change(self):
+        self.run_script("tags", FAKE_MENU='["GARDEN"]')
+        self.run_script("action-items", FAKE_ANSWER="- [ ] Send it")
+        self.run_script("type", FAKE_MENU="Family conversation")
+        self.run_script("action-items", FAKE_ANSWER="- [ ] Send it again")
+        self.assertEqual(self.note_tags(), ["meeting", "GARDEN"])
+        saved = json.loads((self.meeting / ".meeting-analyze.json").read_text())
+        self.assertEqual(saved, {"type": "family", "tags": ["GARDEN"]})
+
+    def test_adding_tags_without_a_menu(self):
+        r = self.run_script("tags", "--add", "GARDEN,GARDEN/Roses")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertFalse((self.log / "menu-args").exists())
+        self.assertEqual(self.note_tags(), ["meeting", "GARDEN", "GARDEN/Roses"])
+
+    def test_meeting_notes_suggest_tags_for_you_to_confirm(self):
+        answer = "## Summary\n\nWe planned the garden.\n\nSuggested tags: GARDEN, GARDEN/Roses, Made-up"
+        r = self.run_script("notes", FAKE_ANSWER=answer, FAKE_MENU='["GARDEN"]')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        prompt = (self.log / "prompt").read_text()
+        self.assertIn("Suggested tags:", prompt)
+        self.assertIn("GARDEN/Tulips", prompt, "Claude picks from the vault's tags")
+        offered = (self.log / "menu-options").read_text().splitlines()
+        self.assertEqual(offered, ["GARDEN", "GARDEN/Roses"], "only tags the vault has")
+        self.assertIn("--selected GARDEN", (self.log / "menu-args").read_text())
+        self.assertEqual(self.note_tags(), ["meeting", "GARDEN"])
+        text = self.the_note().read_text()
+        self.assertIn("We planned the garden.", text)
+        self.assertNotIn("Suggested tags", text)
+
+    def test_suggestions_skipped_or_none_keep_the_notes(self):
+        answer = "We planned the garden.\n\nSuggested tags: GARDEN"
+        r = self.run_script("notes", FAKE_ANSWER=answer)  # the checklist closed with Escape
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.note_tags(), ["meeting"])
+        self.assertIn("We planned the garden.", self.the_note().read_text())
+        (self.log / "menu-args").unlink()
+        self.run_script("notes", FAKE_ANSWER="We planned it.\n\nSuggested tags: none")
+        self.assertFalse((self.log / "menu-args").exists())
+        self.run_script("tags", "--add", "GARDEN")
+        self.run_script("notes", FAKE_ANSWER="Again.\n\nSuggested tags: GARDEN")
+        self.assertFalse((self.log / "menu-args").exists(), "nothing new to suggest")
 
 
 if __name__ == "__main__":

@@ -46,6 +46,10 @@ name = "Ask Claude about this meeting…"
 command = "~/.local/bin/meeting-analyze ask"
 
 [[action]]
+name = "Tags…"
+command = "~/.local/bin/meeting-analyze tags"
+
+[[action]]
 name = "Name speakers (Claude)"
 command = "~/.local/bin/meeting-analyze speakers"
 

@@ -360,7 +360,7 @@ def write_atomically(path, text):
     os.replace(tmp, path)
 
 
-def file_in_vault(vault, meeting, sections, show=True):
+def file_in_vault(vault, meeting, sections, show=True, untag=()):
     """sections: [(kind, heading, body)]. Returns the note's path. With show
     the analyses go into the recorder's side panel too; without, only when
     they are there already."""
@@ -383,6 +383,7 @@ def file_in_vault(vault, meeting, sections, show=True):
         text = put_section(text, "chapters", "Chapters", chapters)
     text = put_section(text, "transcript", "Transcript", meeting.part("Transcript") or meeting.transcript)
     text = set_people(text, meeting.people)
+    text = set_tags(text, meeting_tags(meeting.dir), untag)
     write_atomically(note, text)
     if update_panel(meeting, text, show) and on_screen(meeting.dir):
         reopen(meeting.dir)
@@ -503,16 +504,28 @@ def prompt_file(kind, recording_type=None):
 
 # --- recording types ------------------------------------------------------------
 
-def meeting_type(folder):
+def settings(folder):
+    """What this script keeps in the meeting folder: its type and tags."""
     try:
-        kind = json.loads((Path(folder) / TYPE_FILE).read_text()).get("type")
-    except (OSError, ValueError, AttributeError):
-        return "meeting"
+        saved = json.loads((Path(folder) / TYPE_FILE).read_text())
+    except (OSError, ValueError):
+        return {}
+    return saved if isinstance(saved, dict) else {}
+
+
+def save_setting(folder, **values):
+    saved = settings(folder)
+    saved.update(values)
+    write_atomically(Path(folder) / TYPE_FILE, json.dumps(saved) + "\n")
+
+
+def meeting_type(folder):
+    kind = settings(folder).get("type")
     return kind if kind in TYPES else "meeting"
 
 
 def save_type(folder, kind):
-    write_atomically(Path(folder) / TYPE_FILE, json.dumps({"type": kind}) + "\n")
+    save_setting(folder, type=kind)
 
 
 def choose_type(current, title):
@@ -553,8 +566,12 @@ def analyse(kind):
     vault = find_vault()
     instructions = file.read_text()
     heading = heading_of(instructions, kind)
-    answer, bad = check_quotes(ask(build_prompt(instructions, meeting, vault), meeting),
-                               meeting.transcript)
+    if kind == "notes":
+        answer = ask(build_prompt(ask_for_tags(instructions, vault), meeting, vault), meeting)
+        answer = confirm_tags(answer, vault, meeting)
+    else:
+        answer = ask(build_prompt(instructions, meeting, vault), meeting)
+    answer, bad = check_quotes(answer, meeting.transcript)
     sections = [(kind, heading, answer)]
     previous = None
     if kind == "notes":
@@ -567,6 +584,177 @@ def analyse(kind):
     if previous is not None:
         link_back(previous, note)
     finish(vault, note, answer, heading, bad)
+
+
+# --- tags --------------------------------------------------------------------------
+
+# A tag in a note: # and a letter after a space, a bracket or the line start, so
+# not a link's #heading. Colours like #fff are not tags, nor code like
+# `#port: 5432` pasted into a note, nor anything in `code`.
+TAG = re.compile(r"(?:^|(?<=[\s(,]))#([^\W\d_][\w/-]*)(?![\w/-]*:)", re.M)
+HEX = re.compile(r"[0-9a-fA-F]{3,8}")
+NEW_TAG = "New tag…"
+DEFAULT_TAG = "meeting"  # every meeting note has it
+
+
+def front_tags(text):
+    """The tags in a note's properties, as a list or one per line."""
+    if not text.startswith("---"):
+        return []
+    front = text.split("\n---", 1)[0]
+    m = re.search(r"^tags:[ \t]*(.*)\n?((?:[ \t]+- .*\n?)*)", front, re.M)
+    if not m:
+        return []
+    inline = m.group(1).strip().strip("[]")
+    tags = [t.strip() for t in inline.split(",") if t.strip()] if inline else []
+    tags += [line.strip()[2:].strip() for line in m.group(2).splitlines()]
+    return [t.strip("'\"").lstrip("#") for t in tags if t.strip("'\"")]
+
+
+def vault_tags(vault):
+    """The vault's tags, most used first, each in its most used spelling
+    (Obsidian does not mind case). Not the tag every meeting note has."""
+    counts, spellings = {}, {}
+    for root, dirs, files in os.walk(vault):
+        dirs[:] = [d for d in dirs if not d.startswith(".")]
+        for name in files:
+            if not name.endswith(".md"):
+                continue
+            try:
+                text = (Path(root) / name).read_text(errors="ignore")
+            except OSError:
+                continue
+            body = re.sub(r"```.*?```", "", text, flags=re.S)
+            body = re.sub(r"`[^`\n]*`", "", body)
+            for tag in TAG.findall(body) + front_tags(text):
+                tag = tag.rstrip("/-")
+                # What Obsidian takes as a tag: no spaces or quotes, not a number.
+                if HEX.fullmatch(tag) or not re.fullmatch(r"[^\W\d_][\w/-]*", tag):
+                    continue
+                key = tag.lower()
+                counts[key] = counts.get(key, 0) + 1
+                spellings.setdefault(key, {})
+                spellings[key][tag] = spellings[key].get(tag, 0) + 1
+    order = sorted(counts, key=lambda k: (-counts[k], k))
+    return [max(spellings[k], key=spellings[k].get) for k in order if k != DEFAULT_TAG]
+
+
+def meeting_tags(folder):
+    tags = settings(folder).get("tags")
+    return [t for t in tags if isinstance(t, str)] if isinstance(tags, list) else []
+
+
+def parse_tags(text):
+    """Typed tags: separated by commas, # optional, spaces become dashes."""
+    tags = []
+    for part in text.split(","):
+        tag = re.sub(r"\s+", "-", part.strip().lstrip("#")).strip("-/")
+        if tag:
+            tags.append(tag)
+    return tags
+
+
+def unique(tags):
+    seen, out = set(), []
+    for t in tags:
+        if t.lower() not in seen:
+            seen.add(t.lower())
+            out.append(t)
+    return out
+
+
+def set_tags(text, add, remove=()):
+    """Adds tags to a note's properties and takes `remove` away, leaving the
+    tags you added yourself alone."""
+    if not text.startswith("---"):
+        return text
+    front, sep, body = text.partition("\n---\n")
+    if not sep:
+        return text
+    gone = {t.lower() for t in remove}
+    current = [t for t in front_tags(text) if t.lower() not in gone]
+    tags = unique(current + list(add))
+    lines = front.split("\n")
+    out, i, placed = [], 0, False
+    while i < len(lines):
+        if lines[i].startswith("tags:"):
+            i += 1
+            while i < len(lines) and re.match(r"[ \t]+- ", lines[i]):
+                i += 1
+            out.append("tags:")
+            out += [f"  - {t}" for t in tags]
+            placed = True
+            continue
+        out.append(lines[i])
+        i += 1
+    if not placed and tags:
+        out += ["tags:"] + [f"  - {t}" for t in tags]
+    return "\n".join(out) + sep + body
+
+
+def tag_meeting(args):
+    meeting = Meeting()
+    vault = find_vault()
+    current = meeting_tags(meeting.dir)
+    if args[:1] == ["--add"]:
+        chosen = unique(current + parse_tags(" ".join(args[1:]).replace(" ", ",")))
+    else:
+        known = [t for t in vault_tags(vault) if t.lower() not in {c.lower() for c in current}]
+        selected = [a for t in current for a in ("--selected", t)]
+        picked = menu_select(f"Tags for {meeting.title}", [NEW_TAG, *current, *known],
+                             "--multiple", "--width", "520", "--maxheight", "560", *selected)
+        try:
+            chosen = json.loads(picked)
+        except ValueError:
+            chosen = [picked]
+        if NEW_TAG in chosen:
+            chosen = [t for t in chosen if t != NEW_TAG]
+            chosen += parse_tags(menu_input("New tags, separated by commas", width=520))
+        chosen = unique(chosen)
+    removed = [t for t in current if t.lower() not in {c.lower() for c in chosen}]
+    save_setting(meeting.dir, tags=chosen)
+    note = file_in_vault(vault, meeting, [], show=False, untag=removed)
+    print(f"{obsidian_link(vault, note)} Tags: {', '.join(chosen) or 'none'}")
+
+
+SUGGESTED = re.compile(r"\n*^\**Suggested tags:\**[ \t]*(.*)\s*\Z", re.M | re.I)
+
+
+def ask_for_tags(instructions, vault):
+    """The notes instructions, asking Claude to pick tags from the vault's."""
+    known = vault_tags(vault)[:80]
+    if not known:
+        return instructions
+    return (instructions.rstrip() + "\n\nLast, on a line of its own, write `Suggested tags:` and "
+            "the tags from this list that fit this recording, separated by commas, or `none`. "
+            "Only tags from this list, and only ones that clearly fit: " + ", ".join(known))
+
+
+def confirm_tags(answer, vault, meeting):
+    """Takes Claude's suggested tags off the answer and offers the ones the
+    vault has, and the meeting does not yet, in a checklist, all ticked.
+    The ones you keep are saved with the meeting. Returns the answer."""
+    m = SUGGESTED.search(answer)
+    if not m:
+        return answer
+    answer = answer[:m.start()].rstrip() + "\n"
+    by_key = {t.lower(): t for t in vault_tags(vault)}
+    current = {t.lower() for t in meeting_tags(meeting.dir)}
+    offered = unique(by_key[t.lower()] for t in parse_tags(m.group(1))
+                     if t.lower() in by_key and t.lower() not in current)
+    if not offered:
+        return answer
+    selected = [a for t in offered for a in ("--selected", t)]
+    try:
+        picked = menu_select(f"Tags for {meeting.title}: Claude suggests", offered,
+                             "--multiple", "--width", "520", *selected)
+        kept = json.loads(picked)
+    except (Failure, ValueError):
+        return answer  # skipped: the notes are saved all the same
+    kept = [t for t in kept if t in offered]
+    if kept:
+        save_setting(meeting.dir, tags=unique(meeting_tags(meeting.dir) + kept))
+    return answer
 
 
 # --- since last time -------------------------------------------------------------
@@ -1337,6 +1525,8 @@ def main(args):
             import_files(args[1:])
         elif args[:1] == ["handoff"]:
             handoff(args[1:])
+        elif args[:1] == ["tags"]:
+            tag_meeting(args[1:])
         elif args[:1] == ["prune"]:
             prune(args[1:])
         elif args and args[0] in commands:
