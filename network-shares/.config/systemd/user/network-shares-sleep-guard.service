@@ -1,0 +1,15 @@
+[Unit]
+Description=Disconnect file-browser network shares before sleep
+# Network shares left mounted (Beelink over SFTP, NAS over SMB) can block
+# suspend. See ~/.local/bin/network-shares-sleep-guard.
+After=dbus.socket
+Requires=dbus.socket
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/network-shares-sleep-guard
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=default.target

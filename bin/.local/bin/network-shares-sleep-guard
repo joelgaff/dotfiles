@@ -1,0 +1,72 @@
+#!/bin/bash
+# Disconnect network file shares (SFTP, SMB) opened in the file browser before
+# the laptop sleeps.
+#
+# A share left mounted over the network can stop the laptop from sleeping: the
+# network goes down for sleep, the FUSE threads behind the share block waiting
+# on it, and the kernel can't freeze them, so every suspend attempt fails with
+# "Device or resource busy" and logind keeps retrying. Omarchy's own sleep hook
+# lazy-unmounts the FUSE mount, but that doesn't unblock threads already stuck.
+#
+# This holds a logind "delay" inhibitor, so logind waits for it before
+# sleeping. When sleep is announced it unmounts the shares while the network is
+# still up, then exits, which releases the inhibitor. The systemd user service
+# restarts it after wake, ready for the next sleep (same pattern as Omarchy's
+# omarchy-system-sleep-monitor).
+#
+# The sidebar bookmarks are untouched: clicking one reconnects as before.
+#
+# Usage:
+#   network-shares-sleep-guard               hold the inhibitor and wait (service)
+#   network-shares-sleep-guard --unmount-now unmount right away (testing/manual)
+
+set -u
+
+BACKENDS=(gvfsd-sftp gvfsd-smb gvfsd-smb-browse gvfsd-dav)
+
+unmount_shares() {
+  local uri
+
+  while IFS= read -r uri; do
+    [[ -n $uri ]] || continue
+    timeout 3 gio mount -u "$uri" 2>/dev/null || true
+  done < <(gio mount -l 2>/dev/null | grep -o -E -- '-> (sftp|smb|davs?)://[^ ]+' | cut -c4-)
+
+  # A backend that didn't let go (network already gone, server unreachable) is
+  # killed outright: its pending requests then fail instead of blocking.
+  local backend
+  for backend in "${BACKENDS[@]}"; do
+    pkill -x "$backend" 2>/dev/null || true
+  done
+
+  return 0
+}
+
+wait_for_sleep() {
+  local line
+  while IFS= read -r line; do
+    if [[ $line == *"boolean true"* ]]; then
+      unmount_shares
+      return 0
+    fi
+  done < <(exec dbus-monitor --system \
+    "type='signal',sender='org.freedesktop.login1',interface='org.freedesktop.login1.Manager',member='PrepareForSleep'")
+}
+
+case ${1:-} in
+  --unmount-now)
+    unmount_shares
+    exit 0
+    ;;
+  --inhibited)
+    wait_for_sleep
+    exit 0
+    ;;
+esac
+
+exec systemd-inhibit \
+  --what=sleep \
+  --mode=delay \
+  --who="Network shares" \
+  --why="Disconnect file-browser network shares before sleep" \
+  "$0" --inhibited
