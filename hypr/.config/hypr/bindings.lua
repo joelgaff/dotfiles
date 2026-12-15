@@ -63,3 +63,7 @@ o.bind("SUPER + D", "Timebox planner", "omarchy-shell shell toggle hawzhin.timeb
 -- Meeting Recorder: highlight this moment of the running recording (Ctrl+B in
 -- the app; does nothing when nothing is being recorded).
 o.bind("SUPER + ALT + B", "Highlight this moment in the meeting", "omarchy-meeting-recorder highlight")
+
+-- Office speakers: both Edifier pairs as one output (connects them over
+-- Bluetooth if needed). See ~/.local/bin/office-speakers.
+o.bind("SUPER + ALT + O", "Office speakers (all 4)", "office-speakers")

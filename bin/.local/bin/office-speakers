@@ -1,0 +1,71 @@
+#!/bin/bash
+# Switch all audio to the office speaker group: both Edifier pairs over
+# Bluetooth, combined into one output by office-speakers.service.
+#
+# Connects any pair that has dropped off Bluetooth, waits for the group to pick
+# both up, makes the group the default output and moves anything already
+# playing onto it.
+#
+# The speakers' Bluetooth addresses are read from the group's PipeWire config
+# (~/.config/pipewire/office-speakers.conf), which lives outside this public
+# repo, so nothing machine- or room-specific is kept here.
+
+set -u
+
+CONF="$HOME/.config/pipewire/office-speakers.conf"
+SINK=office_speakers
+LABEL="Office speakers (all 4)"
+
+say() {
+  if command -v omarchy-osd >/dev/null; then
+    omarchy-osd -i volume-high -m "$1" 2>/dev/null || notify-send "$LABEL" "$1"
+  else
+    notify-send "$LABEL" "$1"
+  fi
+}
+
+[[ -r $CONF ]] || { say "No group config at $CONF"; exit 1; }
+
+mapfile -t macs < <(grep -o -E 'bluez_output\.([0-9A-F]{2}_){5}[0-9A-F]{2}' "$CONF" | cut -d. -f2 | tr _ : | sort -u)
+((${#macs[@]})) || { say "No speakers named in $CONF"; exit 1; }
+
+systemctl --user start office-speakers.service
+
+connected() { bluetoothctl info "$1" 2>/dev/null | grep -q "^\s*Connected: yes"; }
+
+missing=()
+for mac in "${macs[@]}"; do
+  for _ in 1 2 3; do
+    connected "$mac" && break
+    timeout 15 bluetoothctl --timeout 12 connect "$mac" >/dev/null 2>&1
+  done
+  connected "$mac" || missing+=("$mac")
+done
+
+# The group creates one stream per pair as each Bluetooth sink appears.
+want=$(( ${#macs[@]} - ${#missing[@]} ))
+streams() { pw-dump 2>/dev/null | grep -c "\"node.name\": \"output.${SINK}_bluez_output"; }
+for _ in $(seq 30); do
+  pactl list short sinks | grep -q -w "$SINK" && (( $(streams) >= want )) && break
+  sleep 0.5
+done
+
+pactl list short sinks | grep -q -w "$SINK" || { say "Speaker group didn't start"; exit 1; }
+
+pactl set-default-sink "$SINK"
+# Everything playing moves over, except the group's own feeds to the two pairs:
+# moving those onto the group would loop it into itself.
+while read -r input; do
+  pactl move-sink-input "$input" "$SINK" 2>/dev/null
+done < <(pactl -f json list sink-inputs 2>/dev/null | python3 -c '
+import json, sys
+for i in json.load(sys.stdin):
+    if not i["properties"].get("node.name", "").startswith("output.'"$SINK"'_"):
+        print(i["index"])
+')
+
+if ((${#missing[@]})); then
+  say "$LABEL — ${#missing[@]} pair not connected (off or out of range?)"
+  exit 2
+fi
+say "$LABEL"
