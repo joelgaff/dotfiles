@@ -1,17 +1,16 @@
 {
   "bar": {
-    "background": "none",
+    "background": "glassy",
     "layout": {
       "center": [],
       "centerBegin": [],
-      "centerEnd": [
-        {
-          "id": "hawzhin.timebox"
-        }
-      ],
+      "centerEnd": [],
       "left": [
         {
           "id": "omarchy.workspaces"
+        },
+        {
+          "id": "hawzhin.timebox"
         },
         {
           "id": "omarchy.menu"
@@ -34,9 +33,6 @@
             },
             {
               "id": "jankeesvw.meeting-recorder"
-            },
-            {
-              "id": "omarchy.dropbox"
             },
             {
               "id": "omarchy.monitor"
@@ -75,14 +71,14 @@
               "microphoneAudio": "on",
               "webcam": "medium",
               "webcamDevice": ""
-            },
-            {
-              "id": "nixfred.blip"
             }
           ],
           "label": "Extra",
           "showBorder": true,
           "trigger": "hover"
+        },
+        {
+          "id": "nixfred.blip"
         },
         {
           "id": "joelgaff.plain-english"
@@ -116,6 +112,9 @@
         },
         {
           "id": "omarchy.microphone"
+        },
+        {
+          "id": "omarchy.mv7plus"
         },
         {
           "id": "ssupt.audio-control"
@@ -198,6 +197,9 @@
     "omarchy.clock",
     "omarchy.audio"
   ],
+  "dock": {
+    "visibility": "hidden"
+  },
   "idle": {
     "displayOff": 600,
     "lock": 3600,
@@ -212,9 +214,6 @@
     },
     {
       "id": "io.voxtype.settings"
-    },
-    {
-      "id": "omarchy.dropbox"
     },
     {
       "id": "omarchy.monitor"
@@ -241,7 +240,10 @@
       "id": "joelgaff.voicenotes"
     },
     {
-      "id": "io.github.tahadx.reel"
+      "id": "io.github.tahadx.reel",
+      "microphoneAudio": "on",
+      "webcam": "medium",
+      "webcamDevice": "/dev/video2"
     },
     {
       "id": "nixfred.blip"

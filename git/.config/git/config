@@ -24,7 +24,8 @@
   gpgsign = true
 
 [credential "https://github.com"]
-	helper = /home/joel/.local/bin/git-credential-gh-mise
+	helper = 
+	helper = !/usr/bin/gh auth git-credential
 [credential "https://gist.github.com"]
 	helper = 
-	helper = !/home/joel/.local/share/mise/installs/gh/2.101.0/gh_2.101.0_linux_amd64/bin/gh auth git-credential
+	helper = !/usr/bin/gh auth git-credential
