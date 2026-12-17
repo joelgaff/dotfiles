@@ -277,6 +277,37 @@ class UpdatesTheNote(Base):
                                     "## Transcript")
         (self.meeting / "transcript.md").write_text(highlighted)
 
+    def with_screenshot(self):
+        shots = self.meeting / "screenshots"
+        shots.mkdir()
+        (shots / "chart.png").write_bytes(b"png")
+        (self.meeting / "transcript.md").write_text(TRANSCRIPT.replace(
+            "**[00:05] Joel:**",
+            "![Screenshot 00:03](screenshots/chart.png)\n\n**[00:05] Joel:**"))
+
+    def test_screenshots_show_in_the_note_where_they_were_taken(self):
+        self.with_screenshot()
+        r = self.run_script("action-items", FAKE_ANSWER="- [ ] x")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        stored = self.notes_dir() / "screenshots/202612020959 Weekly sync/chart.png"
+        self.assertEqual(stored.read_bytes(), b"png")
+        text = self.the_note().read_text()
+        self.assertIn("**[00:01] Maya Lee:** Joel, can you send the invoice by Friday?\n\n"
+                      "![[voice/Omarchy Meeting Recorder/screenshots/202612020959 Weekly sync/chart.png]]\n\n"
+                      "**[00:05] Joel:**", text)
+        self.assertNotIn("](screenshots/", text)
+        # A rerun neither doubles nor breaks it.
+        self.run_script("action-items", FAKE_ANSWER="- [ ] again")
+        self.assertEqual(self.the_note().read_text().count("chart.png"), 1)
+
+    def test_a_screenshot_that_is_gone_stays_as_it_was(self):
+        self.with_screenshot()
+        (self.meeting / "screenshots/chart.png").unlink()
+        r = self.run_script("action-items", FAKE_ANSWER="- [ ] x")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("![Screenshot 00:03](screenshots/chart.png)", self.the_note().read_text())
+        self.assertFalse((self.notes_dir() / "screenshots").exists())
+
     def test_highlights_go_into_the_note_near_the_top(self):
         self.with_highlights()
         r = self.run_script("action-items", FAKE_ANSWER="- [ ] send the invoice")

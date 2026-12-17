@@ -360,6 +360,26 @@ def write_atomically(path, text):
     os.replace(tmp, path)
 
 
+SCREENSHOT = re.compile(r"^!\[Screenshot [^\]]*\]\(screenshots/([^)/]+)\)$", re.M)
+
+
+def with_screenshots(vault, meeting, transcript):
+    """The recorder puts screenshots in the transcript as
+    ![Screenshot 00:12](screenshots/file.png), next to transcript.md. They are
+    copied into the vault, beside the notes, and embedded from there; one whose
+    file is gone stays as it was."""
+    def embed(m):
+        source = meeting.dir / "screenshots" / m.group(1)
+        if not source.is_file():
+            return m.group(0)
+        stored = vault / NOTES_FOLDER / "screenshots" / meeting.id / source.name
+        if not stored.is_file() or stored.stat().st_size != source.stat().st_size:
+            stored.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(source, stored)
+        return f"![[{stored.relative_to(vault).as_posix()}]]"
+    return SCREENSHOT.sub(embed, transcript)
+
+
 def file_in_vault(vault, meeting, sections, show=True, untag=()):
     """sections: [(kind, heading, body)]. Returns the note's path. With show
     the analyses go into the recorder's side panel too; without, only when
@@ -381,7 +401,8 @@ def file_in_vault(vault, meeting, sections, show=True, untag=()):
     chapters = meeting.part("Chapters")
     if chapters:
         text = put_section(text, "chapters", "Chapters", chapters)
-    text = put_section(text, "transcript", "Transcript", meeting.part("Transcript") or meeting.transcript)
+    transcript = with_screenshots(vault, meeting, meeting.part("Transcript") or meeting.transcript)
+    text = put_section(text, "transcript", "Transcript", transcript)
     text = set_people(text, meeting.people)
     text = set_tags(text, meeting_tags(meeting.dir), untag)
     write_atomically(note, text)
