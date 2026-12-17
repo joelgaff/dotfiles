@@ -41,6 +41,28 @@ off='{"state":"off"}'
 FAKE_NOTIFY = """#!/bin/bash
 echo "$*" >> "$FAKE_LOG/notified"
 """
+# hermes send -t telegram TEXT: Bert passing a message on.
+FAKE_HERMES = """#!/bin/bash
+echo "$*" >> "$FAKE_LOG/telegram"
+"""
+# ssh [-o opt]... HOST COMMAND: runs COMMAND with bash in $FAKE_REMOTE_HOME,
+# the other machine's home; FAKE_SSH_DOWN makes the host unreachable.
+FAKE_SSH = """#!/usr/bin/env python3
+import os, subprocess, sys
+args = sys.argv[1:]
+while args and args[0].startswith("-"):
+    args = args[2:] if args[0] == "-o" else args[1:]
+host, cmd = args[0], " ".join(args[1:])
+with open(os.path.join(os.environ["FAKE_LOG"], "ssh"), "a") as f:
+    f.write(f"{host}: {cmd}\\n")
+if os.environ.get("FAKE_SSH_DOWN"):
+    sys.exit(255)
+home = os.environ["FAKE_REMOTE_HOME"]
+os.makedirs(home, exist_ok=True)
+env = {k: v for k, v in os.environ.items() if not k.startswith(("XDG_", "MRL_"))}
+env["HOME"] = home
+sys.exit(subprocess.run(["bash", "-c", cmd], cwd=home, env=env).returncode)
+"""
 
 
 class MeetingRecorderLocal(unittest.TestCase):
@@ -52,6 +74,7 @@ class MeetingRecorderLocal(unittest.TestCase):
         fakes.mkdir()
         for name, body in [("gh", FAKE_GH), ("pacman", FAKE_PACMAN),
                            ("cargo", FAKE_CARGO), ("notify-send", FAKE_NOTIFY),
+                           ("hermes", FAKE_HERMES), ("ssh", FAKE_SSH),
                            ("sudo", FAKE_SUDO), ("omarchy-meeting-recorder", FAKE_WATCH_RECORDER)]:
             p = fakes / name
             p.write_text(body)
@@ -64,6 +87,8 @@ class MeetingRecorderLocal(unittest.TestCase):
                         FAKE_LOG=str(self.log), FAKE_PRS=str(self.prs_file),
                         XDG_STATE_HOME=str(self.tmp / "state"),
                         XDG_CACHE_HOME=str(self.tmp / "cache"),
+                        XDG_CONFIG_HOME=str(self.tmp / "config"),
+                        FAKE_REMOTE_HOME=str(self.tmp / "laptop"),
                         MRL_OVERRIDE=str(self.override),
                         MRL_UPSTREAM="someone/omarchy-meeting-recorder",
                         GIT_AUTHOR_NAME="T", GIT_AUTHOR_EMAIL="t@example.com",
@@ -329,6 +354,104 @@ class MeetingRecorderLocal(unittest.TestCase):
         r = self.run_it("rebuild", FAKE_TESTS_FAIL="1")
         self.assertNotEqual(r.returncode, 0)
         self.assertFalse((self.tmp / "cache/meeting-recorder-local/omarchy-meeting-recorder").exists())
+
+    # Built on this machine, run on another: ~/.config/meeting-recorder-local/runs-on
+    def runs_on(self, host="laptop"):
+        cfg = self.tmp / "config/meeting-recorder-local"
+        cfg.mkdir(parents=True, exist_ok=True)
+        (cfg / "runs-on").write_text(host + "\n")
+
+    def telegram(self):
+        f = self.log / "telegram"
+        return f.read_text() if f.exists() else ""
+
+    def laptop_copy(self):
+        return self.tmp / "laptop/.cache/meeting-recorder-local/omarchy-meeting-recorder"
+
+    def test_elsewhere_the_check_asks_that_machine_about_its_build(self):
+        self.runs_on()
+        r = self.run_it("check", "--notify")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("packaged", r.stdout)
+        self.assertIn("laptop: ", (self.log / "ssh").read_text())
+
+    def test_elsewhere_an_up_to_date_build_needs_nothing(self):
+        self.runs_on()
+        self.pr_branch(81, "notes.txt", "notes\n")
+        self.set_pr(81, "OPEN")
+        self.install_override([81])
+        r = self.run_it("check", "--notify")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("up to date", r.stdout)
+        self.assertEqual(self.telegram() + self.notified(), "")
+
+    def test_elsewhere_news_goes_to_telegram_once(self):
+        self.runs_on()
+        self.pr_branch(81, "notes.txt", "notes\n")
+        self.set_pr(81, "OPEN")
+        self.install_override([81])
+        self.commit("src/fix.rs", "fix\n", "A fix")
+        self.run_it("check", "--notify")
+        self.run_it("check", "--notify")
+        self.assertEqual(self.telegram().count("rebuild"), 1, self.telegram())
+        self.assertIn("-t telegram", self.telegram())
+        self.assertEqual(self.notified(), "", "a desktop notification here goes unseen")
+
+    def test_elsewhere_an_unreachable_machine_is_checked_next_time(self):
+        self.runs_on()
+        self.install_override([81])
+        r = self.run_it("check", "--notify", FAKE_SSH_DOWN="1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("can't reach laptop", r.stdout)
+        self.assertEqual(self.telegram() + self.notified(), "")
+
+    def test_elsewhere_rebuild_sends_the_build_there(self):
+        self.runs_on()
+        self.pr_branch(81, "notes.txt", "notes\n")
+        self.set_pr(81, "OPEN")
+        self.install_override([81], content="old\n")
+        self.commit("app.txt", "v2\n", "Upstream change")
+        main = self.head()
+        r = self.run_it("rebuild")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.laptop_copy().read_text(), "v2\n")
+        self.assertTrue(os.access(self.laptop_copy(), os.X_OK))
+        self.assertIn("On laptop, run: meeting-recorder-local install", r.stdout)
+        # Not installed there yet: the check still sees the old build.
+        self.assertNotIn("up to date", self.run_it("check").stdout)
+        # Installed there: the check takes the rebuild as what is installed.
+        self.override.write_text("v2\n")
+        r = self.run_it("check")
+        self.assertIn("up to date", r.stdout)
+        build = json.loads((self.tmp / "state/meeting-recorder-local/build.json").read_text())
+        self.assertEqual(build, {"prs": [81], "base": main})
+
+    def test_elsewhere_install_is_for_the_other_machine(self):
+        self.runs_on()
+        self.pr_branch(81, "notes.txt", "notes\n")
+        self.set_pr(81, "OPEN")
+        self.run_it("rebuild", "81")
+        r = self.run_it("install")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("on laptop", r.stderr)
+        self.assertFalse((self.log / "sudo").exists())
+
+    def test_install_of_a_build_sent_from_elsewhere_needs_no_clone(self):
+        """On the laptop: no clone, no rebuild record, just the build it was sent."""
+        laptop = self.tmp / "laptop"
+        self.laptop_copy().parent.mkdir(parents=True)
+        self.laptop_copy().write_text("sent\n")
+        self.override.parent.mkdir(parents=True)
+        # A record left from when it built for itself.
+        old = laptop / ".local/state/meeting-recorder-local"
+        old.mkdir(parents=True)
+        (old / "build.json").write_text(json.dumps({"prs": [81], "base": self.base}))
+        r = self.run_it("install", XDG_CACHE_HOME=str(laptop / ".cache"),
+                        XDG_STATE_HOME=str(laptop / ".local/state"),
+                        MRL_REPO=str(laptop / "no-clone-here"))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.override.read_text(), "sent\n")
+        self.assertIn("Installed", r.stdout)
 
 
 if __name__ == "__main__":

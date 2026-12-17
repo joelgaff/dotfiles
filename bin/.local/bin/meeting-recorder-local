@@ -16,15 +16,23 @@ Usage:
   meeting-recorder-local install            # put the rebuild in place (asks sudo),
                                             # not while a meeting is being recorded
 
+To build on one machine and run the app on another, put the other machine's
+ssh name in ~/.config/meeting-recorder-local/runs-on on the building one. Then
+check and rebuild run there: check asks the other machine over ssh and sends
+its news to Telegram (hermes send), rebuild copies the build across, and
+`meeting-recorder-local install` is run on the other machine, which needs no
+clone of its own.
+
 Environment: MRL_REPO (default ~/Work/omarchy-meeting-recorder, with upstream as
 "origin"), MRL_UPSTREAM (owner/name, default from origin's URL), MRL_OVERRIDE
 (default /usr/local/bin/omarchy-meeting-recorder).
 """
 
-import filecmp
+import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -35,10 +43,13 @@ REPO = Path(os.environ.get("MRL_REPO", HOME / "Work/omarchy-meeting-recorder"))
 OVERRIDE = Path(os.environ.get("MRL_OVERRIDE", "/usr/local/bin/omarchy-meeting-recorder"))
 STATE = Path(os.environ.get("XDG_STATE_HOME", HOME / ".local/state")) / "meeting-recorder-local"
 CACHE = Path(os.environ.get("XDG_CACHE_HOME", HOME / ".cache")) / "meeting-recorder-local"
+CONFIG = Path(os.environ.get("XDG_CONFIG_HOME", HOME / ".config")) / "meeting-recorder-local"
 BUILD = STATE / "build.json"        # what the installed local build holds
 PENDING = CACHE / "pending.json"    # what the last rebuild holds, until installed
 BUILT = CACHE / "omarchy-meeting-recorder"
 SRC = CACHE / "src"
+# Where a build sent from elsewhere lands: BUILT, on the machine it runs on.
+SENT = "~/.cache/meeting-recorder-local/omarchy-meeting-recorder"
 # Upstream changes to these don't change the app, so they're no reason to rebuild.
 NOT_CODE = [":(exclude)*.md", ":(exclude)screenshots", ":(exclude)docs"]
 
@@ -46,6 +57,41 @@ NOT_CODE = [":(exclude)*.md", ":(exclude)screenshots", ":(exclude)docs"]
 def die(msg):
     print(f"meeting-recorder-local: {msg}", file=sys.stderr)
     sys.exit(1)
+
+
+class Unreachable(Exception):
+    pass
+
+
+def runs_on():
+    """The ssh name of the machine the app runs on, when that isn't this one."""
+    try:
+        return (CONFIG / "runs-on").read_text().strip() or None
+    except OSError:
+        return None
+
+
+def there(cmd, stdin=None):
+    """Run a shell command on the machine the app runs on."""
+    host = runs_on()
+    argv = (["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", host, cmd]
+            if host else ["bash", "-c", cmd])
+    r = subprocess.run(argv, input=stdin, capture_output=True)
+    if host and r.returncode == 255:
+        raise Unreachable(host)
+    return r
+
+
+def sha256(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def installed_sha():
+    """The sha256 of the local build in place, or None when there is none."""
+    if not runs_on():
+        return sha256(OVERRIDE) if OVERRIDE.exists() else None
+    r = there(f"sha256sum {shlex.quote(str(OVERRIDE))} 2>/dev/null")
+    return r.stdout.decode().split()[0] if r.returncode == 0 and r.stdout.strip() else None
 
 
 def git(*args, cwd=REPO, check=True):
@@ -87,10 +133,10 @@ def version(text):
 
 
 def package_version():
-    r = subprocess.run(["pacman", "-Q", "omarchy-meeting-recorder"], capture_output=True, text=True)
+    r = there("pacman -Q omarchy-meeting-recorder")
     if r.returncode != 0:
         return None
-    return r.stdout.split()[-1].split("-")[0]
+    return r.stdout.decode().split()[-1].split("-")[0]
 
 
 def first_release_with(sha):
@@ -109,12 +155,13 @@ def load(path):
 def status():
     """(message, needs_action)."""
     pkg = package_version()
-    if not OVERRIDE.exists():
+    installed = installed_sha()
+    if not installed:
         return f"Using the packaged build ({pkg or 'not installed'}); no local build.", False
 
     # A rebuild that has since been installed becomes the build we track.
     pending = load(PENDING)
-    if pending and BUILT.exists() and filecmp.cmp(BUILT, OVERRIDE, shallow=False):
+    if pending and BUILT.exists() and sha256(BUILT) == installed:
         STATE.mkdir(parents=True, exist_ok=True)
         BUILD.write_text(json.dumps(pending))
         PENDING.unlink()
@@ -164,12 +211,21 @@ def status():
 
 
 def check(notify):
-    msg, act = status()
+    try:
+        msg, act = status()
+    except Unreachable as e:
+        print(f"I can't reach {e}; I'll check next time.")
+        return
     print(msg)
     if notify and act:
         last = STATE / "notified"
         if not last.exists() or last.read_text() != msg:
-            subprocess.run(["notify-send", "Meeting Recorder local build", msg])
+            if runs_on():  # nobody sees a desktop notification on this machine
+                hermes = shutil.which("hermes") or str(HOME / ".local/bin/hermes")
+                subprocess.run([hermes, "send", "-t", "telegram",
+                                f"Meeting Recorder local build: {msg}"])
+            else:
+                subprocess.run(["notify-send", "Meeting Recorder local build", msg])
             STATE.mkdir(parents=True, exist_ok=True)
             last.write_text(msg)
 
@@ -213,7 +269,19 @@ def rebuild(numbers):
     PENDING.write_text(json.dumps({"prs": open_, "base": base}))
     with_prs = ", ".join(label(n) for n in open_) or "no PRs"
     print(f"Built upstream main ({base[:7]}) with {with_prs}.")
-    print("Install it with: meeting-recorder-local install")
+    host = runs_on()
+    if not host:
+        print("Install it with: meeting-recorder-local install")
+        return
+    send = (f"mkdir -p $(dirname {SENT}) && cat > {SENT}.part && chmod 755 {SENT}.part"
+            f" && mv {SENT}.part {SENT}")
+    try:
+        sent = there(send, stdin=BUILT.read_bytes()).returncode == 0
+    except Unreachable:
+        sent = False
+    if not sent:
+        die(f"built, but couldn't copy it to {host}; run rebuild again once it's reachable")
+    print(f"On {host}, run: meeting-recorder-local install")
 
 
 def recorder_state():
@@ -237,6 +305,8 @@ def recorder_state():
 
 
 def install():
+    if runs_on():
+        die(f"the app runs on {runs_on()}: run meeting-recorder-local install on {runs_on()}")
     if not BUILT.exists():
         die("nothing to install: run meeting-recorder-local rebuild first")
     state = recorder_state()
@@ -244,7 +314,8 @@ def install():
         die(f"the recorder is {state}; install once the meeting is done")
     if subprocess.run(["sudo", "install", "-m755", str(BUILT), str(OVERRIDE)]).returncode != 0:
         die("sudo install failed; nothing changed")
-    status()  # takes the rebuild as what is installed now
+    if PENDING.exists():  # built here: take the rebuild as what is installed now
+        status()
     print("Installed." + ("" if state == "off" else
                           " Quit the recorder (Ctrl+Q) and open it again to use it."))
 
